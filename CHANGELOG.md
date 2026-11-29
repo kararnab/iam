@@ -47,6 +47,18 @@ then.
 - `jwt.RemoteKeysConfig.MaxStale`: past it, with every fetch failing,
   `RemoteKeys` trusts no key until a fetch succeeds. Blocking the fetch can
   then no longer keep a withdrawn key alive. Zero keeps today's behaviour.
+- `webauthn.Config.Algorithms`: the credential algorithms accepted, most
+  preferred first ([#41](https://github.com/kararnab/iam/issues/41)).
+  Registration offers only these, and at login a stored credential with
+  any other algorithm is refused before its signature is checked. The
+  error wraps `provider.ErrInvalidCredentials` and the new
+  `webauthn.ErrAlgorithmNotAllowed`. Empty keeps go-webauthn's default list
+  (RSA included), as before.
+- `webauthn.Algorithm` with constants (ES256 … RS512, ML-DSA-44/65/87),
+  `RecommendedAlgorithms` (EdDSA and ES256, with ML-DSA first on Go 1.27+),
+  `SupportedAlgorithms`, `CredentialAlgorithm(cred)` and
+  `Provider.AlgorithmAllowed`, to find credentials a narrower policy would
+  refuse.
 
 ### Changed
 
