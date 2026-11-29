@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/kararnab/iam/v2/audit"
+	"github.com/kararnab/iam/v2/keyring"
 	"github.com/kararnab/iam/v2/metrics"
 	"github.com/kararnab/iam/v2/mfa"
 	"github.com/kararnab/iam/v2/session"
@@ -105,6 +106,14 @@ type MFAKeys interface {
 	// It needs a store implementing mfa.SecretResealer, otherwise
 	// ErrMFAResealUnsupported.
 	ResealTOTP(ctx context.Context, subjectID string) (bool, error)
+
+	// RecoveryCodesUnderOldKeys counts the subject's unused recovery codes
+	// hashed under a key other than the active one. Those hashes cannot be
+	// moved (the codes themselves are never stored), so removing that key
+	// makes the codes stop working; ask the user to regenerate them first,
+	// or accept that they will need new ones. Codes hashed the unkeyed way
+	// (before MFA.Keys) do not depend on any key and are not counted.
+	RecoveryCodesUnderOldKeys(ctx context.Context, subjectID string) (int, error)
 }
 
 var _ MFAKeys = (*service)(nil)
@@ -135,6 +144,27 @@ func (s *service) ResealTOTP(ctx context.Context, subjectID string) (bool, error
 	return moved, nil
 }
 
+func (s *service) RecoveryCodesUnderOldKeys(ctx context.Context, subjectID string) (int, error) {
+	store := s.cfg.MFA.Store
+	if store == nil {
+		return 0, ErrMFANotConfigured
+	}
+	f, err := store.GetTOTP(ctx, subjectID)
+	switch {
+	case errors.Is(err, mfa.ErrNotFound):
+		return 0, nil
+	case err != nil:
+		return 0, unavailableErr(err)
+	}
+	n := 0
+	for _, h := range f.RecoveryCodes {
+		if id := keyring.TagKeyID(h); id != "" && id != s.mfaKeys.ActiveID() {
+			n++
+		}
+	}
+	return n, nil
+}
+
 // TOTPEnrollment is returned by BeginTOTPEnrollment. Secret is shown to
 // the user once; it has no JSON encoding on purpose.
 type TOTPEnrollment struct {
@@ -157,6 +187,31 @@ type mfaChallenge struct {
 	Mode      session.Mode `json:"m"`
 	Provider  string       `json:"p"`
 	Expires   int64        `json:"e"`
+}
+
+// recoveryLabel is the key-derivation label of recovery-code tags.
+const recoveryLabel = "iam-mfa-recovery-v2"
+
+// newRecoveryCodes returns new codes and the hashes to store: keyed tags
+// under the active MFA key, or, with only the legacy MFA.Key, the unkeyed
+// v2.4.0 hash, so that a legacy-only configuration stays readable by v2.4.0.
+func (s *service) newRecoveryCodes() ([]string, [][]byte) {
+	codes := mfa.GenerateRecoveryCodes()
+	hashes := make([][]byte, len(codes))
+	for i, c := range codes {
+		if tag, ok := s.mfaKeys.Tag(recoveryLabel, []byte(mfa.NormalizeRecoveryCode(c))); ok {
+			hashes[i] = tag
+		} else {
+			hashes[i] = mfa.HashRecoveryCode(c)
+		}
+	}
+	return codes, hashes
+}
+
+// recoveryCandidates are the hashes a typed code may be stored under: its
+// tag under each MFA key, active first, then the unkeyed hash.
+func (s *service) recoveryCandidates(code string) [][]byte {
+	return append(s.mfaKeys.Tags(recoveryLabel, []byte(mfa.NormalizeRecoveryCode(code))), mfa.HashRecoveryCode(code))
 }
 
 // mfaLabel is the key-derivation label for one purpose. It is the label
@@ -313,7 +368,7 @@ func (s *service) ConfirmTOTPEnrollment(ctx context.Context, subjectID, code str
 			return nil, err
 		}
 	}
-	codes, hashes := mfa.NewRecoveryCodes()
+	codes, hashes := s.newRecoveryCodes()
 	f.Confirmed, f.LastStep, f.RecoveryCodes = true, step, hashes
 	if err := store.PutTOTP(ctx, f); err != nil {
 		return nil, unavailableErr(err)
@@ -362,7 +417,7 @@ func (s *service) RegenerateRecoveryCodes(ctx context.Context, subjectID string)
 	case err != nil:
 		return nil, unavailableErr(err)
 	}
-	codes, hashes := mfa.NewRecoveryCodes()
+	codes, hashes := s.newRecoveryCodes()
 	f.RecoveryCodes = hashes
 	if err := store.PutTOTP(ctx, f); err != nil {
 		return nil, unavailableErr(err)
@@ -473,9 +528,16 @@ func (s *service) checkCode(ctx context.Context, subjectID, code string, client 
 		return "", ErrInvalidMFACode
 	}
 
-	used, err := store.UseRecoveryCode(ctx, subjectID, mfa.HashRecoveryCode(code))
-	if err != nil {
-		return "", unavailableErr(err)
+	used := false
+	if len(code) <= mfa.MaxRecoveryCodeLen {
+		for _, h := range s.recoveryCandidates(code) {
+			if used, err = store.UseRecoveryCode(ctx, subjectID, h); err != nil {
+				return "", unavailableErr(err)
+			}
+			if used {
+				break
+			}
+		}
 	}
 	if !used {
 		s.failMFA(ctx, subjectID, client, "invalid_recovery_code")

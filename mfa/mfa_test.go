@@ -78,3 +78,36 @@ func TestRecoveryCodes(t *testing.T) {
 		}
 	}
 }
+
+func TestGenerateRecoveryCodes(t *testing.T) {
+	codes := GenerateRecoveryCodes()
+	if len(codes) != RecoveryCodeCount {
+		t.Fatalf("%d codes", len(codes))
+	}
+	seen := map[string]bool{}
+	for _, c := range codes {
+		parts := strings.Split(c, "-")
+		if len(parts) != 4 || len(c) != 19 {
+			t.Fatalf("code %q is not xxxx-xxxx-xxxx-xxxx", c)
+		}
+		norm := NormalizeRecoveryCode(c)
+		if len(norm)*5 != RecoveryCodeBits {
+			t.Fatalf("code %q carries %d bits", c, len(norm)*5)
+		}
+		if strings.Trim(norm, "abcdefghijklmnopqrstuvwxyz234567") != "" {
+			t.Fatalf("code %q has characters outside base32", c)
+		}
+		if seen[norm] {
+			t.Fatal("duplicate code")
+		}
+		seen[norm] = true
+	}
+	if NormalizeRecoveryCode("AB-cd ef") != "abcdef" {
+		t.Fatal("NormalizeRecoveryCode")
+	}
+	if !bytesEqual(HashRecoveryCode("ABCD-efgh"), HashRecoveryCode("abcdefgh")) {
+		t.Fatal("HashRecoveryCode depends on case or dashes")
+	}
+}
+
+func bytesEqual(a, b []byte) bool { return string(a) == string(b) }

@@ -34,6 +34,15 @@ then.
   whole-factor `PutTOTP` could undo a concurrent step advance or bring back
   a used recovery code, so it is never used for this. New error
   `iam.ErrMFAResealUnsupported`.
+- Stronger MFA recovery codes ([#42](https://github.com/kararnab/iam/issues/42)).
+  New codes carry 80 random bits (`xxxx-xxxx-xxxx-xxxx`, was 50). With
+  `MFA.Keys` set they are stored as an HMAC under the active MFA key,
+  tagged with its ID (`keyring.Ring.Tag`), so a database copy alone can't be
+  brute-forced. With only the legacy `MFA.Key`, they are stored as the
+  unkeyed v2.4.0 hash. Codes from v2.4.0 keep working. New
+  `MFAKeys.RecoveryCodesUnderOldKeys` counts codes a key removal would
+  break; `mfa.GenerateRecoveryCodes`, `mfa.NormalizeRecoveryCode` and
+  `mfa.MaxRecoveryCodeLen`. `mfa.NewRecoveryCodes` is deprecated.
 - `httpauth.CSRFConfig.Keys`: `Keys[0]` issues CSRF tokens and every key is
   accepted.
 - `oidc.CodeFlowConfig.Keys` and `webauthn.Config.Keys` for the flow cookie

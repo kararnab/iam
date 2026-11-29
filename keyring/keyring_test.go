@@ -242,3 +242,68 @@ func TestNewCopiesSecrets(t *testing.T) {
 		t.Fatalf("the ring kept a reference to the caller's slice: %v", err)
 	}
 }
+
+func TestTags(t *testing.T) {
+	legacyOnly := mustRing(t, nil, secret(1))
+	if _, ok := legacyOnly.Tag("label", []byte("x")); ok {
+		t.Fatal("a legacy-only ring produced a tag")
+	}
+	if got := legacyOnly.Tags("label", []byte("x")); len(got) != 0 {
+		t.Fatalf("legacy-only Tags = %d", len(got))
+	}
+
+	old := mustRing(t, []keyring.Key{{ID: "old", Secret: secret(1)}}, nil)
+	rotated := mustRing(t, []keyring.Key{{ID: "new", Secret: secret(2)}, {ID: "old", Secret: secret(1)}}, nil)
+
+	tag, ok := old.Tag("label", []byte("code"))
+	if !ok || keyring.TagKeyID(tag) != "old" || len(tag) != 2+3+32 {
+		t.Fatalf("tag = %x", tag)
+	}
+	again, _ := old.Tag("label", []byte("code"))
+	if !bytes.Equal(tag, again) {
+		t.Fatal("tags are not deterministic")
+	}
+	cands := rotated.Tags("label", []byte("code"))
+	if len(cands) != 2 || keyring.TagKeyID(cands[0]) != "new" || !bytes.Equal(cands[1], tag) {
+		t.Fatalf("rotated candidates = %x", cands)
+	}
+	for name, other := range map[string][]byte{
+		"other msg":   mustTag(t, old, "label", "code2"),
+		"other label": mustTag(t, old, "label2", "code"),
+	} {
+		if bytes.Equal(other, tag) {
+			t.Errorf("%s gives the same tag", name)
+		}
+	}
+	sameIDOtherSecret := mustRing(t, []keyring.Key{{ID: "old", Secret: secret(3)}}, nil)
+	if bytes.Equal(mustTag(t, sameIDOtherSecret, "label", "code"), tag) {
+		t.Fatal("tag does not depend on the secret")
+	}
+	// A tag must not be computable as a seal-key derivative: the label
+	// domain-separates them, and a seal of the same input differs.
+	sealed, _ := old.Seal("label", []byte("code"), nil)
+	if bytes.Contains(sealed, tag[5:]) {
+		t.Fatal("tag bytes appear in a seal")
+	}
+
+	for name, notTag := range map[string][]byte{
+		"legacy sha256": bytes.Repeat([]byte{0x01}, 32),
+		"empty":         nil,
+		"short":         {0x01, 0x03, 'o', 'l', 'd'},
+		"bad id":        append([]byte{0x01, 0x01, ' '}, make([]byte, 32)...),
+		"wrong version": append([]byte{0x02, 0x03, 'o', 'l', 'd'}, make([]byte, 32)...),
+	} {
+		if id := keyring.TagKeyID(notTag); id != "" {
+			t.Errorf("%s parsed as a tag for %q", name, id)
+		}
+	}
+}
+
+func mustTag(t *testing.T, r *keyring.Ring, label, msg string) []byte {
+	t.Helper()
+	tag, ok := r.Tag(label, []byte(msg))
+	if !ok {
+		t.Fatal("no tag")
+	}
+	return tag
+}
