@@ -34,6 +34,15 @@ then.
   whole-factor `PutTOTP` could undo a concurrent step advance or bring back
   a used recovery code, so it is never used for this. New error
   `iam.ErrMFAResealUnsupported`.
+- Stronger MFA recovery codes ([#42](https://github.com/kararnab/iam/issues/42)).
+  New codes carry 80 random bits (`xxxx-xxxx-xxxx-xxxx`, was 50). With
+  `MFA.Keys` set they are stored as an HMAC under the active MFA key,
+  tagged with its ID (`keyring.Ring.Tag`), so a database copy alone can't be
+  brute-forced. With only the legacy `MFA.Key`, they are stored as the
+  unkeyed v2.4.0 hash. Codes from v2.4.0 keep working. New
+  `MFAKeys.RecoveryCodesUnderOldKeys` counts codes a key removal would
+  break; `mfa.GenerateRecoveryCodes`, `mfa.NormalizeRecoveryCode` and
+  `mfa.MaxRecoveryCodeLen`. `mfa.NewRecoveryCodes` is deprecated.
 - `httpauth.CSRFConfig.Keys`: `Keys[0]` issues CSRF tokens and every key is
   accepted.
 - `oidc.CodeFlowConfig.Keys` and `webauthn.Config.Keys` for the flow cookie
@@ -47,12 +56,32 @@ then.
 - `jwt.RemoteKeysConfig.MaxStale`: past it, with every fetch failing,
   `RemoteKeys` trusts no key until a fetch succeeds. Blocking the fetch can
   then no longer keep a withdrawn key alive. Zero keeps today's behaviour.
+- `webauthn.Config.Algorithms`: the credential algorithms accepted, most
+  preferred first ([#41](https://github.com/kararnab/iam/issues/41)).
+  Registration offers only these, and at login a stored credential with
+  any other algorithm is refused before its signature is checked. The
+  error wraps `provider.ErrInvalidCredentials` and the new
+  `webauthn.ErrAlgorithmNotAllowed`. Empty keeps go-webauthn's default list
+  (RSA included), as before.
+- `webauthn.Algorithm` with constants (ES256 … RS512, ML-DSA-44/65/87),
+  `RecommendedAlgorithms` (EdDSA and ES256, with ML-DSA first on Go 1.27+),
+  `SupportedAlgorithms`, `CredentialAlgorithm(cred)` and
+  `Provider.AlgorithmAllowed`, to find credentials a narrower policy would
+  refuse.
+- `docs/crypto.md`: every primitive iam uses, where it is used and how its
+  key rotates, plus post-quantum notes
+  ([#43](https://github.com/kararnab/iam/issues/43)).
+- Tests: `TestCoreCryptoImports` (the core imports no RSA, ECDSA or legacy
+  primitives, and SHA-1 only for TOTP), and JWT algorithm-confusion and
+  header-key-injection tables covering every signing algorithm an attacker
+  could use against HS256 and EdDSA keys.
 
 ### Changed
 
 - The `MFA.Key`, `CSRFConfig.Key`, `CodeFlowConfig.Key` and
   `webauthn.Config.Key` fields are now the legacy key: still accepted, and
   still the sealing key when `Keys` is empty.
+- CI pins govulncheck (v1.10.0) instead of `@latest`.
 
 ## [2.4.0] — 2026-11-16
 

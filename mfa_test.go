@@ -486,3 +486,116 @@ func TestMFAKeysConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestMFARecoveryCodeHashing(t *testing.T) {
+	keyA := keyring.Key{ID: "2026-12", Secret: []byte("recovery-code key A of 32 bytes!")}
+	keyB := keyring.Key{ID: "2027-06", Secret: []byte("recovery-code key B of 32 bytes!")}
+	stored := func(t *testing.T, f *mfaFixture) [][]byte {
+		t.Helper()
+		tf, err := f.store.GetTOTP(ctx, "s-admin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tf.RecoveryCodes
+	}
+	use := func(t *testing.T, f *mfaFixture, code string) error {
+		t.Helper()
+		ch := f.challenge(t, session.ModeCookie)
+		_, err := f.m.CompleteMFA(ctx, iam.MFARequest{Challenge: ch, Code: code})
+		return err
+	}
+
+	t.Run("80-bit codes; legacy-only config stores v2.4.0-readable hashes", func(t *testing.T) {
+		f := newMFAFixture(t, nil)
+		f.enroll(t)
+		for i, h := range stored(t, f) {
+			if len(f.codes[i]) != 19 {
+				t.Fatalf("code %q is not 80-bit xxxx-xxxx-xxxx-xxxx", f.codes[i])
+			}
+			if !bytes.Equal(h, mfa.HashRecoveryCode(f.codes[i])) {
+				t.Fatal("legacy-only config did not store the v2.4.0 hash")
+			}
+		}
+	})
+
+	t.Run("keyed hashes when MFA.Keys is set", func(t *testing.T) {
+		f := newMFAFixture(t, func(c *iam.Config) { c.MFA.Keys, c.MFA.Key = []keyring.Key{keyA}, nil })
+		f.enroll(t)
+		for i, h := range stored(t, f) {
+			if keyring.TagKeyID(h) != keyA.ID || bytes.Equal(h, mfa.HashRecoveryCode(f.codes[i])) {
+				t.Fatalf("hash %x is not a tag under %s", h, keyA.ID)
+			}
+		}
+		if err := use(t, f, strings.ToUpper(strings.ReplaceAll(f.codes[0], "-", " "))); err != nil {
+			t.Fatalf("keyed code as typed = %v", err)
+		}
+		if err := use(t, f, f.codes[0]); !errors.Is(err, iam.ErrInvalidMFACode) {
+			t.Fatalf("reused keyed code = %v", err)
+		}
+		if err := use(t, f, strings.Repeat("a", mfa.MaxRecoveryCodeLen+1)); !errors.Is(err, iam.ErrInvalidMFACode) {
+			t.Fatalf("over-long code = %v", err)
+		}
+	})
+
+	t.Run("v2.4.0 codes keep working after MFA.Keys is set", func(t *testing.T) {
+		f := newMFAFixture(t, nil)
+		f.enroll(t)
+		old, hashes := mfa.NewRecoveryCodes() //nolint:staticcheck // SA1019: the v2.4.0 codes are the point of this test
+		tf, _ := f.store.GetTOTP(ctx, "s-admin")
+		tf.RecoveryCodes = hashes
+		_ = f.store.PutTOTP(ctx, tf)
+
+		g := newMFAFixture(t, func(c *iam.Config) {
+			c.MFA.Store, c.MFA.Keys, c.MFA.Key = f.store, []keyring.Key{keyA}, mfaKey
+			c.Now = f.clock.Now
+		})
+		g.store, g.clock = f.store, f.clock
+		if err := use(t, g, old[0]); err != nil {
+			t.Fatalf("v2.4.0 code = %v", err)
+		}
+		if n, err := g.svc.(iam.MFAKeys).RecoveryCodesUnderOldKeys(ctx, "s-admin"); n != 0 || err != nil {
+			t.Fatalf("unkeyed codes counted as under an old key: %d, %v", n, err)
+		}
+	})
+
+	t.Run("rotation: old-key codes work while the key stays, and are counted", func(t *testing.T) {
+		f := newMFAFixture(t, func(c *iam.Config) { c.MFA.Keys, c.MFA.Key = []keyring.Key{keyA}, nil })
+		f.enroll(t)
+		on := func(keys ...keyring.Key) *mfaFixture {
+			g := newMFAFixture(t, func(c *iam.Config) {
+				c.MFA.Store, c.MFA.Keys, c.MFA.Key = f.store, keys, nil
+				c.Now = f.clock.Now
+			})
+			g.store, g.clock, g.secret = f.store, f.clock, f.secret
+			return g
+		}
+		rotated := on(keyB, keyA)
+		mk := rotated.svc.(iam.MFAKeys)
+		if n, err := mk.RecoveryCodesUnderOldKeys(ctx, "s-admin"); n != mfa.RecoveryCodeCount || err != nil {
+			t.Fatalf("under old keys = %d, %v", n, err)
+		}
+		if err := use(t, rotated, f.codes[0]); err != nil {
+			t.Fatalf("old-key code during rotation = %v", err)
+		}
+		if n, _ := mk.RecoveryCodesUnderOldKeys(ctx, "s-admin"); n != mfa.RecoveryCodeCount-1 {
+			t.Fatalf("after use = %d", n)
+		}
+		fresh, err := rotated.m.RegenerateRecoveryCodes(ctx, "s-admin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, _ := mk.RecoveryCodesUnderOldKeys(ctx, "s-admin"); n != 0 {
+			t.Fatalf("after regenerating = %d", n)
+		}
+		retired := on(keyB)
+		if err := use(t, retired, fresh[0]); err != nil {
+			t.Fatalf("new-key code after retiring the old key = %v", err)
+		}
+		if err := use(t, retired, f.codes[1]); !errors.Is(err, iam.ErrInvalidMFACode) {
+			t.Fatalf("old-key code after the key was removed = %v", err)
+		}
+		if _, err := newFixture(t, nil).svc.(iam.MFAKeys).RecoveryCodesUnderOldKeys(ctx, "s-admin"); !errors.Is(err, iam.ErrMFANotConfigured) {
+			t.Fatalf("MFA off = %v", err)
+		}
+	})
+}

@@ -78,6 +78,49 @@ it records the new counter and time. Failures wrap
 `provider.ErrInvalidCredentials`, so `Login` throttles them per IP and
 audits them like wrong passwords.
 
+## Algorithms
+
+`Config.Algorithms` lists the credential algorithms you accept, most
+preferred first:
+
+```go
+pk, err := webauthn.New(webauthn.Config{
+    // ...
+    Algorithms: webauthn.RecommendedAlgorithms(), // EdDSA, ES256 (+ ML-DSA with Go 1.27)
+})
+```
+
+- **Registration** offers only these (`pubKeyCredParams`), in this order.
+- **Login** refuses a stored credential with any other algorithm *before*
+  its signature is checked. The error wraps both
+  `provider.ErrInvalidCredentials` (so throttling and audit treat it as a
+  failed sign-in) and `webauthn.ErrAlgorithmNotAllowed`, which you can
+  detect to tell the user to sign in another way and register a new
+  passkey.
+- **Empty** (the default) accepts go-webauthn's whole default list: ES256,
+  ES384, ES512, RS256, RS384, RS512, PS256, PS384, PS512 and EdDSA. This
+  matches earlier releases.
+
+`RecommendedAlgorithms` leaves out RSA. Platform authenticators and security
+keys in general use make EdDSA or ES256 credentials; RS256 mostly comes from
+TPM-backed Windows Hello. Built with Go 1.27 or later, it puts ML-DSA-44,
+-65 and -87 first, so an authenticator that can make a post-quantum
+credential does. `SupportedAlgorithms` lists what the current build can
+verify; ML-DSA needs Go 1.27's `crypto/mldsa`.
+
+**Turning an algorithm off later**, for example RSA after a cryptographic
+advisory:
+
+1. Find the credentials that will stop working:
+   `webauthn.CredentialAlgorithm(cred)` reads a stored credential's
+   algorithm, and `pk.AlgorithmAllowed(alg)` tells you whether it is still
+   accepted. Ask those users to register a new passkey while they still can.
+2. Remove the algorithm from `Algorithms`. Registration stops offering it at
+   once, and its credentials are refused at login.
+3. Users with no other way to sign in use your recovery flow (password
+   reset, or recovery codes with TOTP), then register a new passkey.
+   Delete the old credential with `RemoveCredential`.
+
 ## Ceremony state
 
 The challenge and its options are sealed (AES-GCM, key derived from

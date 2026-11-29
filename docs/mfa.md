@@ -30,7 +30,7 @@ Without `MFA.Store`, nothing changes and the methods return
 ```go
 e, err := m.BeginTOTPEnrollment(ctx, subject.ID, email) // e.URI → QR code, e.Secret → text
 codes, err := m.ConfirmTOTPEnrollment(ctx, subject.ID, codeFromApp)
-// Show codes once: ten "xxxxx-xxxxx" recovery codes.
+// Show codes once: ten "xxxx-xxxx-xxxx-xxxx" recovery codes (80 bits each).
 ```
 
 A factor is pending until confirmed, and pending factors do not affect
@@ -90,6 +90,14 @@ derived from the active MFA key (AES-256-GCM, bound to the subject ID)
 before it reaches the store. A database leak doesn't reveal it, and a
 sealed secret copied to another subject doesn't open.
 
+Recovery codes carry 80 random bits and are stored only as hashes. With
+`MFA.Keys` set, each hash is an HMAC under the active MFA key, tagged with
+the key's ID, so a copy of the database can't be used to brute-force them
+without the key. With only the legacy `MFA.Key`, they're stored as the
+unkeyed SHA-256 hash of v2.4.0, so that configuration stays readable by
+v2.4.0. Codes issued by v2.4.0 (50 bits, unkeyed) keep working until used
+or regenerated.
+
 ### Rotating the MFA key
 
 `MFA.Keys[0]` seals and every key in `MFA.Keys` opens. Each sealed secret
@@ -102,7 +110,12 @@ names its key. To rotate:
    a factor (`svcs.MFAKeys.ResealTOTP(ctx, subjectID)`, or
    `svc.(iam.MFAKeys)`). Your application knows its subjects, so it runs
    that loop.
-3. Once every factor has moved, remove the old key.
+3. Recovery codes can't be moved: only their hashes are stored. Before
+   removing a key, check `RecoveryCodesUnderOldKeys(ctx, subjectID)`. If
+   it isn't zero, ask the user to regenerate their codes, or accept that
+   those codes stop working (the user can still sign in with TOTP and
+   regenerate).
+4. Once every factor has moved, remove the old key.
 
 Moving a factor needs a store that implements `mfa.SecretResealer`, an
 atomic swap of the secret alone; `memstore.MFA` and `pgstore.MFA` do. With

@@ -221,3 +221,49 @@ func (r *Ring) keyed(sealed []byte) (Key, []byte, bool) {
 	}
 	return Key{}, nil, false
 }
+
+// Tag returns a keyed tag of msg under the active key, naming that key:
+// 0x01 | len(id) | id | HMAC-SHA256(HMAC-SHA256(secret, label), msg). Use it
+// to store a value that is checked but never read back (a recovery code), so
+// that a copy of the store alone cannot be brute-forced. ok is false for a
+// ring with no keyed keys (legacy only); the caller keeps its legacy scheme.
+func (r *Ring) Tag(label string, msg []byte) (tag []byte, ok bool) {
+	if len(r.keys) == 0 {
+		return nil, false
+	}
+	return tagWith(r.keys[0], label, msg), true
+}
+
+// Tags returns msg's tag under every keyed key, the active one first: the
+// candidates to look up when checking a value Tag stored under any of them.
+func (r *Ring) Tags(label string, msg []byte) [][]byte {
+	out := make([][]byte, 0, len(r.keys))
+	for _, k := range r.keys {
+		out = append(out, tagWith(k, label, msg))
+	}
+	return out
+}
+
+func tagWith(k Key, label string, msg []byte) []byte {
+	sub := hmac.New(sha256.New, k.Secret)
+	sub.Write([]byte(label))
+	m := hmac.New(sha256.New, sub.Sum(nil))
+	m.Write(msg)
+	out := make([]byte, 0, 2+len(k.ID)+sha256.Size)
+	out = append(out, version, byte(len(k.ID))) //nolint:gosec // G115: New caps IDs at MaxIDLen (64)
+	out = append(out, k.ID...)
+	return m.Sum(out)
+}
+
+// TagKeyID returns the ID of the key a Tag names, or "" when tag is not a
+// Tag (for example a legacy 32-byte hash).
+func TagKeyID(tag []byte) string {
+	if len(tag) < 2 || tag[0] != version {
+		return ""
+	}
+	n := int(tag[1])
+	if n == 0 || len(tag) != 2+n+sha256.Size || !validID(string(tag[2:2+n])) {
+		return ""
+	}
+	return string(tag[2 : 2+n])
+}

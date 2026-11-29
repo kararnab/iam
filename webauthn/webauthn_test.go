@@ -2,14 +2,18 @@ package webauthn
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"math/big"
+	"slices"
 	"testing"
 	"time"
 
@@ -18,6 +22,7 @@ import (
 	"github.com/kararnab/iam/v2"
 	"github.com/kararnab/iam/v2/keyring"
 	"github.com/kararnab/iam/v2/memstore"
+	"github.com/kararnab/iam/v2/passkey"
 	"github.com/kararnab/iam/v2/policy"
 	"github.com/kararnab/iam/v2/provider"
 	"github.com/kararnab/iam/v2/session"
@@ -38,6 +43,7 @@ var (
 type authenticator struct {
 	t         *testing.T
 	key       *ecdsa.PrivateKey
+	rsaKey    *rsa.PrivateKey // set: an RS256 credential instead of ES256
 	id        []byte
 	signCount uint32
 	noUV      bool
@@ -52,6 +58,51 @@ func newAuthenticator(t *testing.T) *authenticator {
 	id := make([]byte, 16)
 	_, _ = rand.Read(id)
 	return &authenticator{t: t, key: key, id: id}
+}
+
+// newRSAAuthenticator is a software passkey with an RSA-2048 key (RS256),
+// as TPM-backed platform authenticators make.
+func newRSAAuthenticator(t *testing.T) *authenticator {
+	t.Helper()
+	a := newAuthenticator(t)
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.key, a.rsaKey = nil, k
+	return a
+}
+
+func (a *authenticator) coseKey() []byte {
+	var key map[int]any
+	if a.rsaKey != nil {
+		e := big.NewInt(int64(a.rsaKey.E)).Bytes()
+		key = map[int]any{1: 3, 3: -257, -1: a.rsaKey.N.Bytes(), -2: e}
+	} else {
+		x, y := make([]byte, 32), make([]byte, 32)
+		a.key.X.FillBytes(x)
+		a.key.Y.FillBytes(y)
+		key = map[int]any{1: 2, 3: -7, -1: 1, -2: x, -3: y}
+	}
+	cose, err := cbor.Marshal(key)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	return cose
+}
+
+func (a *authenticator) sign(digest []byte) []byte {
+	var sig []byte
+	var err error
+	if a.rsaKey != nil {
+		sig, err = rsa.SignPKCS1v15(rand.Reader, a.rsaKey, crypto.SHA256, digest)
+	} else {
+		sig, err = ecdsa.SignASN1(rand.Reader, a.key, digest)
+	}
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	return sig
 }
 
 func (a *authenticator) flags(attested bool) byte {
@@ -74,14 +125,7 @@ func (a *authenticator) authData(rp string, attested bool) []byte {
 		out = append(out, make([]byte, 16)...) // AAGUID
 		out = binary.BigEndian.AppendUint16(out, uint16(len(a.id)))
 		out = append(out, a.id...)
-		x, y := make([]byte, 32), make([]byte, 32)
-		a.key.X.FillBytes(x)
-		a.key.Y.FillBytes(y)
-		cose, err := cbor.Marshal(map[int]any{1: 2, 3: -7, -1: 1, -2: x, -3: y})
-		if err != nil {
-			a.t.Fatal(err)
-		}
-		out = append(out, cose...)
+		out = append(out, a.coseKey()...)
 	}
 	return out
 }
@@ -130,10 +174,7 @@ func (a *authenticator) assert(options []byte, org, userHandle string) []byte {
 	ad := a.authData(rpID, false)
 	cdHash := sha256.Sum256(cd)
 	digest := sha256.Sum256(append(append([]byte{}, ad...), cdHash[:]...))
-	sig, err := ecdsa.SignASN1(rand.Reader, a.key, digest[:])
-	if err != nil {
-		a.t.Fatal(err)
-	}
+	sig := a.sign(digest[:])
 	body, _ := json.Marshal(map[string]any{
 		"id": b64.EncodeToString(a.id), "rawId": b64.EncodeToString(a.id), "type": "public-key",
 		"response": map[string]any{
@@ -152,16 +193,20 @@ type fixture struct {
 	now   time.Time
 }
 
-func newFixture(t *testing.T) *fixture {
+func newFixture(t *testing.T, mutate ...func(*Config)) *fixture {
 	t.Helper()
 	f := &fixture{users: memstore.NewUsers(), creds: memstore.NewPasskeys(), now: time.Now()}
 	f.users.PutSubject(iam.Subject{ID: "s-ana", Roles: []string{"member"}})
 	f.users.PutSubject(iam.Subject{ID: "s-bob", Roles: []string{"member"}})
-	pk, err := New(Config{
+	cfg := Config{
 		RPID: rpID, RPDisplayName: "Example", RPOrigins: []string{origin},
 		Credentials: f.creds, Identities: f.users, Key: []byte("a WebAuthn state key of 32 bytes"),
 		Now: func() time.Time { return f.now },
-	})
+	}
+	for _, m := range mutate {
+		m(&cfg)
+	}
+	pk, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -446,4 +491,164 @@ func TestStateKeyRotation(t *testing.T) {
 	if _, err := during.open(newState, kindRegister); !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("login state opened as registration state: %v", err)
 	}
+}
+
+// pubKeyAlgs returns the algorithms offered in registration options.
+func pubKeyAlgs(t *testing.T, options []byte) []Algorithm {
+	t.Helper()
+	var o struct {
+		PublicKey struct {
+			Params []struct {
+				Alg int64 `json:"alg"`
+			} `json:"pubKeyCredParams"`
+		} `json:"publicKey"`
+	}
+	if err := json.Unmarshal(options, &o); err != nil {
+		t.Fatal(err)
+	}
+	var out []Algorithm
+	for _, p := range o.PublicKey.Params {
+		out = append(out, Algorithm(p.Alg))
+	}
+	return out
+}
+
+// withPolicy rebuilds f's provider and service over the same stores with
+// different algorithms, as after a configuration change.
+func withPolicy(t *testing.T, f *fixture, algs []Algorithm) {
+	t.Helper()
+	pk, err := New(Config{
+		RPID: rpID, RPDisplayName: "Example", RPOrigins: []string{origin},
+		Credentials: f.creds, Identities: f.users, Key: []byte("a WebAuthn state key of 32 bytes"),
+		Algorithms: algs, Now: func() time.Time { return f.now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rbac, _ := policy.NewRBAC(map[string][]policy.Permission{"member": {policy.P("read", "x")}})
+	svc, err := iam.New(iam.Config{Providers: []provider.AuthProvider{pk}, Users: f.users, Sessions: memstore.NewSessions(), Policy: rbac})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pk, f.svc = pk, svc
+}
+
+func TestAlgorithmsDefaultIsUnchanged(t *testing.T) {
+	f := newFixture(t)
+	opts, _, err := f.pk.BeginRegistration(ctx, User{SubjectID: "s-ana", Name: "ana@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pubKeyAlgs(t, opts); !slices.Equal(got, classicalAlgorithms) {
+		t.Fatalf("default offer = %v, want go-webauthn's default list %v", got, classicalAlgorithms)
+	}
+	// An RS256 passkey registers and signs in, as before.
+	a := newRSAAuthenticator(t)
+	f.enroll(t, a, "s-ana")
+	if _, err := f.login(t, a, "s-ana"); err != nil {
+		t.Fatalf("RS256 login with the default policy = %v", err)
+	}
+}
+
+func TestAlgorithmsPolicy(t *testing.T) {
+	noRSA := func(c *Config) { c.Algorithms = []Algorithm{EdDSA, ES256} }
+
+	t.Run("registration offers only the listed algorithms, in order", func(t *testing.T) {
+		f := newFixture(t, noRSA)
+		opts, _, err := f.pk.BeginRegistration(ctx, User{SubjectID: "s-ana", Name: "ana@example.com"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := pubKeyAlgs(t, opts); !slices.Equal(got, []Algorithm{EdDSA, ES256}) {
+			t.Fatalf("offer = %v", got)
+		}
+	})
+
+	t.Run("an RSA credential cannot register", func(t *testing.T) {
+		f := newFixture(t, noRSA)
+		opts, st, err := f.pk.BeginRegistration(ctx, User{SubjectID: "s-ana", Name: "ana@example.com"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := newRSAAuthenticator(t)
+		if _, err := f.pk.FinishRegistration(ctx, "s-ana", st, a.register(opts, origin), "tpm"); !errors.Is(err, ErrRegistration) {
+			t.Fatalf("RS256 registration = %v", err)
+		}
+		if creds, _ := f.pk.Credentials(ctx, "s-ana"); len(creds) != 0 {
+			t.Fatal("refused credential was stored")
+		}
+	})
+
+	t.Run("a stored RSA credential is refused at login, before its signature", func(t *testing.T) {
+		f := newFixture(t) // registered under the default policy
+		a := newRSAAuthenticator(t)
+		f.enroll(t, a, "s-ana")
+		es := newAuthenticator(t)
+		f.enroll(t, es, "s-bob")
+
+		withPolicy(t, f, []Algorithm{EdDSA, ES256})
+
+		// A garbage signature: refusal must not depend on verifying it.
+		a.rsaKey, _ = rsa.GenerateKey(rand.Reader, 2048)
+		_, err := f.login(t, a, "s-ana")
+		if !errors.Is(err, ErrAlgorithmNotAllowed) || !errors.Is(err, provider.ErrInvalidCredentials) {
+			t.Fatalf("RS256 login = %v, want ErrAlgorithmNotAllowed and ErrInvalidCredentials", err)
+		}
+		if _, err := f.login(t, es, "s-bob"); err != nil {
+			t.Fatalf("ES256 login = %v", err)
+		}
+		if c, _ := f.creds.Get(ctx, a.id); !c.LastUsedAt.IsZero() {
+			t.Fatal("a refused credential was recorded as used")
+		}
+	})
+
+	t.Run("CredentialAlgorithm and AlgorithmAllowed", func(t *testing.T) {
+		f := newFixture(t)
+		rs, es := newRSAAuthenticator(t), newAuthenticator(t)
+		f.enroll(t, rs, "s-ana")
+		f.enroll(t, es, "s-bob")
+		g := newFixture(t, noRSA)
+		for id, want := range map[string]Algorithm{string(rs.id): RS256, string(es.id): ES256} {
+			c, err := f.creds.Get(ctx, []byte(id))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := CredentialAlgorithm(c)
+			if err != nil || got != want {
+				t.Fatalf("CredentialAlgorithm = %v, %v; want %v", got, err, want)
+			}
+			if g.pk.AlgorithmAllowed(got) == got.RSA() {
+				t.Fatalf("AlgorithmAllowed(%v) under no-RSA policy", got)
+			}
+		}
+		if _, err := CredentialAlgorithm(&passkey.Credential{PublicKey: []byte{0xff}}); err == nil {
+			t.Fatal("garbage key parsed")
+		}
+	})
+
+	t.Run("config validation", func(t *testing.T) {
+		users := memstore.NewUsers()
+		base := Config{RPID: rpID, RPDisplayName: "x", RPOrigins: []string{origin}, Credentials: memstore.NewPasskeys(), Identities: users, Key: make([]byte, 32)}
+		for name, algs := range map[string][]Algorithm{
+			"unknown":   {Algorithm(-999)},
+			"duplicate": {ES256, ES256},
+			"ES256K":    {Algorithm(-47)},
+		} {
+			cfg := base
+			cfg.Algorithms = algs
+			if _, err := New(cfg); err == nil {
+				t.Errorf("%s: accepted", name)
+			}
+		}
+		cfg := base
+		cfg.Algorithms = RecommendedAlgorithms()
+		if _, err := New(cfg); err != nil {
+			t.Errorf("RecommendedAlgorithms: %v", err)
+		}
+		for _, a := range RecommendedAlgorithms() {
+			if a.RSA() {
+				t.Errorf("RecommendedAlgorithms includes %v", a)
+			}
+		}
+	})
 }

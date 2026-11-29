@@ -3,8 +3,8 @@
 //
 // Codes use the parameters every authenticator app supports: HMAC-SHA1,
 // 6 digits, 30-second steps. IAM seals TOTP secrets before they reach the
-// Store (see iam.MFAConfig.Key), and stores recovery codes only as SHA-256
-// hashes.
+// Store (see iam.MFAConfig.Keys), and stores recovery codes only as hashes,
+// keyed when MFAConfig.Keys is set.
 package mfa
 
 import (
@@ -111,25 +111,49 @@ func Validate(secret []byte, code string, now time.Time, skew int) (int64, bool)
 	return found, ok == 1
 }
 
-// NewRecoveryCodes returns RecoveryCodeCount new recovery codes, to show
-// the user once, and their hashes, to store. Each code has 50 random bits,
-// formatted "xxxxx-xxxxx".
+// RecoveryCodeBits is the entropy of a code from GenerateRecoveryCodes.
+const RecoveryCodeBits = 80
+
+// MaxRecoveryCodeLen bounds what is hashed when checking a typed code.
+const MaxRecoveryCodeLen = 64
+
+var recoveryEncoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
+
+// GenerateRecoveryCodes returns RecoveryCodeCount new recovery codes, to
+// show the user once. Each has RecoveryCodeBits random bits, formatted
+// "xxxx-xxxx-xxxx-xxxx". iam stores them as keyed hashes (or, with only the
+// legacy MFA key configured, HashRecoveryCode).
+func GenerateRecoveryCodes() []string {
+	codes := make([]string, 0, RecoveryCodeCount)
+	for range RecoveryCodeCount {
+		b := make([]byte, RecoveryCodeBits/8)
+		_, _ = rand.Read(b)                     // never fails (crypto/rand, Go 1.24+)
+		s := recoveryEncoding.EncodeToString(b) // 16 characters
+		codes = append(codes, s[0:4]+"-"+s[4:8]+"-"+s[8:12]+"-"+s[12:16])
+	}
+	return codes
+}
+
+// NewRecoveryCodes returns RecoveryCodeCount new 50-bit recovery codes,
+// formatted "xxxxx-xxxxx", and their HashRecoveryCode hashes.
+//
+// Deprecated: iam no longer uses it. Use GenerateRecoveryCodes, which has
+// RecoveryCodeBits of entropy.
 func NewRecoveryCodes() (codes []string, hashes [][]byte) {
-	enc := base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
 	for range RecoveryCodeCount {
 		b := make([]byte, 7)
 		_, _ = rand.Read(b)
-		s := enc.EncodeToString(b)[:10]
+		s := recoveryEncoding.EncodeToString(b)[:10]
 		codes = append(codes, s[:5]+"-"+s[5:])
 		hashes = append(hashes, HashRecoveryCode(s))
 	}
 	return codes, hashes
 }
 
-// HashRecoveryCode normalizes a recovery code as typed (case, spaces and
-// dashes do not matter) and returns its hash.
-func HashRecoveryCode(code string) []byte {
-	norm := strings.Map(func(r rune) rune {
+// NormalizeRecoveryCode returns a recovery code as typed in the form that is
+// hashed: without dashes or spaces, lower case.
+func NormalizeRecoveryCode(code string) string {
+	return strings.Map(func(r rune) rune {
 		switch {
 		case r == '-' || r == ' ':
 			return -1
@@ -138,7 +162,14 @@ func HashRecoveryCode(code string) []byte {
 		}
 		return r
 	}, code)
-	sum := sha256.Sum256([]byte("iam-recovery-v1:" + norm))
+}
+
+// HashRecoveryCode returns the unkeyed SHA-256 hash of a recovery code as
+// typed (case, spaces and dashes do not matter). It is how codes were
+// stored before keyed hashes, and how they still are when only the legacy
+// MFA key is configured.
+func HashRecoveryCode(code string) []byte {
+	sum := sha256.Sum256([]byte("iam-recovery-v1:" + NormalizeRecoveryCode(code)))
 	return sum[:]
 }
 
@@ -156,7 +187,9 @@ type TOTP struct {
 	// LastStep is the last time step accepted, for replay protection.
 	LastStep int64
 
-	// RecoveryCodes are the SHA-256 hashes of the unused recovery codes.
+	// RecoveryCodes are the hashes of the unused recovery codes: keyed
+	// tags (keyring.Tag) or, from before keyed hashes or with only the
+	// legacy MFA key, HashRecoveryCode. Opaque to stores.
 	RecoveryCodes [][]byte
 
 	CreatedAt time.Time

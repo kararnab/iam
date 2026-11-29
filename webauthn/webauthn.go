@@ -83,6 +83,16 @@ type Config struct {
 	// opens state while set, and seals when Keys is empty.
 	Key []byte
 
+	// Algorithms are the credential algorithms accepted, most preferred
+	// first. New registrations offer only these, and at login a stored
+	// credential using any other algorithm is refused before its signature
+	// is checked (ErrAlgorithmNotAllowed), so removing an algorithm here
+	// also stops existing credentials that use it. Empty accepts every
+	// algorithm of go-webauthn's default list, RSA included, as before this
+	// field existed. RecommendedAlgorithms is a good choice for new
+	// deployments.
+	Algorithms []Algorithm
+
 	// Timeout bounds a ceremony. Default 5 minutes, max 15 minutes.
 	Timeout time.Duration
 
@@ -98,6 +108,7 @@ type Provider struct {
 	identities iam.IdentityStore
 	keys       *keyring.Ring
 	label      string
+	algorithms []Algorithm
 	timeout    time.Duration
 	now        func() time.Time
 }
@@ -131,6 +142,10 @@ func New(cfg Config) (*Provider, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	algorithms, err := resolveAlgorithms(cfg.Algorithms)
+	if err != nil {
+		return nil, err
+	}
 	w, err := gowebauthn.New(&gowebauthn.Config{
 		RPID:          cfg.RPID,
 		RPDisplayName: cfg.RPDisplayName,
@@ -151,7 +166,7 @@ func New(cfg Config) (*Provider, error) {
 
 	return &Provider{
 		name: cfg.Name, w: w, creds: cfg.Credentials, identities: cfg.Identities,
-		keys: ring, label: "iam-webauthn-state-v1:" + cfg.Name, timeout: cfg.Timeout, now: cfg.Now,
+		keys: ring, label: "iam-webauthn-state-v1:" + cfg.Name, algorithms: algorithms, timeout: cfg.Timeout, now: cfg.Now,
 	}, nil
 }
 
@@ -275,7 +290,7 @@ func (p *Provider) BeginRegistration(ctx context.Context, u User) (options []byt
 		lc := toLibrary(c)
 		exclude = append(exclude, lc.Descriptor())
 	}
-	creation, session, err := p.w.BeginRegistration(wu, gowebauthn.WithExclusions(exclude))
+	creation, session, err := p.w.BeginRegistration(wu, gowebauthn.WithExclusions(exclude), p.registrationOptions())
 	if err != nil {
 		return nil, "", fmt.Errorf("webauthn: %w", err)
 	}
@@ -304,6 +319,11 @@ func (p *Provider) FinishRegistration(ctx context.Context, subjectID, st string,
 	lc, err := p.w.CreateCredential(wu, s.Session, parsed)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrRegistration, err)
+	}
+	// go-webauthn already holds the response to the parameters sealed in
+	// the state; this keeps the rule in one place should that change.
+	if alg, err := algorithmOf(lc.PublicKey); err != nil || !p.AlgorithmAllowed(alg) {
+		return nil, fmt.Errorf("%w: %w", ErrRegistration, ErrAlgorithmNotAllowed)
 	}
 
 	transports := make([]string, len(lc.Transport))
@@ -382,6 +402,7 @@ func (p *Provider) Authenticate(ctx context.Context, params map[string]string) (
 
 	var stored *passkey.Credential
 	var storeErr error
+	var refused bool
 	handler := func(rawID, userHandle []byte) (gowebauthn.User, error) {
 		c, err := p.creds.Get(ctx, rawID)
 		if err != nil {
@@ -393,12 +414,21 @@ func (p *Provider) Authenticate(ctx context.Context, params map[string]string) (
 		if c.SubjectID != string(userHandle) {
 			return nil, errors.New("webauthn: user handle does not match the credential")
 		}
+		// Refused before go-webauthn checks the signature: an algorithm
+		// that is no longer trusted proves nothing either way.
+		if alg, err := algorithmOf(c.PublicKey); err != nil || !p.AlgorithmAllowed(alg) {
+			refused = true
+			return nil, ErrAlgorithmNotAllowed
+		}
 		stored = c
 		return &user{id: c.SubjectID, creds: []gowebauthn.Credential{toLibrary(c)}}, nil
 	}
 	_, lc, err := p.w.ValidatePasskeyLogin(handler, s.Session, parsed)
 	if storeErr != nil {
 		return nil, fmt.Errorf("webauthn: credential lookup: %w", storeErr)
+	}
+	if refused {
+		return nil, fmt.Errorf("webauthn: %w: %w", provider.ErrInvalidCredentials, ErrAlgorithmNotAllowed)
 	}
 	if err != nil || stored == nil {
 		return nil, invalid()
