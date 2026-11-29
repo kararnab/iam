@@ -183,3 +183,15 @@ type Store interface {
 	// it was present. Of two concurrent calls, at most one returns true.
 	UseRecoveryCode(ctx context.Context, subjectID string, hash []byte) (bool, error)
 }
+
+// SecretResealer is an optional Store extension that lets iam move a sealed
+// secret to a new key after MFA key rotation, without rewriting the rest of
+// the factor (a whole-factor PutTOTP could undo a concurrent AdvanceTOTP or
+// UseRecoveryCode).
+type SecretResealer interface {
+	// ResealTOTP replaces the subject's Secret with sealed only if it
+	// currently equals old, and reports whether it did. Nothing else about
+	// the factor changes. Missing is (false, nil). Of two concurrent calls
+	// with the same old, at most one returns true.
+	ResealTOTP(ctx context.Context, subjectID string, old, sealed []byte) (bool, error)
+}

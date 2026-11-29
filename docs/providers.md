@@ -85,7 +85,7 @@ the authorization-code flow with **PKCE (S256), state and nonce**:
 flow, err := oidc.NewCodeFlow(g, oidc.CodeFlowConfig{
     RedirectURL:  "https://app.example/auth/google/callback", // registered at Google
     ClientSecret: googleClientSecret,                         // empty for a public client
-    Key:          flowKey,                                    // >= 32 bytes, same on every instance
+    Keys:         []keyring.Key{{ID: "2026-12", Secret: flowKey}}, // >= 32 bytes, same on every instance
     AuthParams:   map[string]string{"prompt": "select_account"},
 })
 
@@ -109,8 +109,10 @@ mux.HandleFunc("GET /auth/google/callback", func(w http.ResponseWriter, r *http.
 - State, nonce and the PKCE verifier live in a short-lived (10 minutes by
   default), **AES-GCM-encrypted** `__Host-` cookie: `HttpOnly`, `Secure`,
   `SameSite=Lax` (the callback is a top-level navigation). No server-side
-  store is needed, and any instance with the same `Key` can take the
+  store is needed, and any instance with the same keys can take the
   callback. Starting another sign-in in the same browser replaces it.
+  To rotate the cookie key, put the new key first in `Keys` and remove the
+  old one after `TTL`. `Key` (v2.4.0) is still accepted as the legacy key.
 - `Callback` always clears the cookie, compares `state` in constant time,
   checks the `iss` parameter when the provider sends one (RFC 9207), and
   exchanges the code with the verifier. It returns `Params` (`id_token`,

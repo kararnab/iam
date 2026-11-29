@@ -63,7 +63,7 @@ func (v *Verifier) Verify(ctx context.Context, tainted string) (*token.Claims, e
 		return nil, invalid("missing key id")
 	}
 	k, ok := keys.Find(v.keys, string(kid))
-	if !ok || k.Alg != alg || validate(k, false) != nil {
+	if !ok || k.Alg != alg || validate(k, false) != nil || k.RetiredAt(v.cfg.Now()) {
 		return nil, invalid("unknown key")
 	}
 

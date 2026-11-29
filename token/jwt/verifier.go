@@ -62,7 +62,7 @@ func (v *Verifier) Verify(
 	}
 
 	k, ok := keys.Find(v.keys, h.Kid)
-	if !ok {
+	if !ok || k.RetiredAt(v.cfg.Now()) {
 		return nil, invalid("unknown key")
 	}
 	if err := k.ValidateForJWT(false); err != nil {

@@ -1,6 +1,7 @@
 package iam_test
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"sync"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/kararnab/iam/v2"
 	"github.com/kararnab/iam/v2/audit"
+	"github.com/kararnab/iam/v2/keyring"
 	"github.com/kararnab/iam/v2/memstore"
 	"github.com/kararnab/iam/v2/mfa"
 	"github.com/kararnab/iam/v2/provider"
@@ -322,6 +324,165 @@ func TestMFAConfig(t *testing.T) {
 			Providers: []provider.AuthProvider{fakeOIDC{}}, Users: f.users, Sessions: memstore.NewSessions(), Policy: adminOnly{}, MFA: cfg,
 		}); err == nil {
 			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// storeOnly hides every optional interface of the store it wraps.
+type storeOnly struct{ mfa.Store }
+
+func TestMFAKeyRotation(t *testing.T) {
+	newKey := keyring.Key{ID: "2026-12", Secret: []byte("a rotated MFA key, also 32 bytes")}
+	keyedHeader := append([]byte{0x01, byte(len(newKey.ID))}, newKey.ID...)
+
+	// on returns a second service sharing f's store, clock and secret,
+	// with different MFA keys.
+	on := func(t *testing.T, f *mfaFixture, keys []keyring.Key, legacy []byte) *mfaFixture {
+		t.Helper()
+		g := newMFAFixture(t, func(c *iam.Config) {
+			c.MFA.Store, c.MFA.Keys, c.MFA.Key = f.store, keys, legacy
+			c.Now = f.clock.Now
+		})
+		g.store, g.clock, g.secret, g.codes = f.store, f.clock, f.secret, f.codes
+		return g
+	}
+	stored := func(t *testing.T, f *mfaFixture) []byte {
+		t.Helper()
+		tf, err := f.store.GetTOTP(ctx, "s-admin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tf.Secret
+	}
+	login := func(t *testing.T, f *mfaFixture) {
+		t.Helper()
+		ch := f.challenge(t, session.ModeCookie)
+		if _, err := f.m.CompleteMFA(ctx, iam.MFARequest{Challenge: ch, Code: f.code()}); err != nil {
+			t.Fatalf("CompleteMFA = %v", err)
+		}
+	}
+
+	t.Run("legacy key only seals as v2.4.0 did", func(t *testing.T) {
+		f := newMFAFixture(t, nil)
+		f.enroll(t)
+		// nonce (12) + 20-byte secret + GCM tag (16), no header.
+		if got := stored(t, f); len(got) != 48 {
+			t.Fatalf("sealed secret is %d bytes, want the v2.4.0 layout (48)", len(got))
+		}
+	})
+
+	t.Run("a code moves the factor to the new key", func(t *testing.T) {
+		f := newMFAFixture(t, nil)
+		f.enroll(t)
+		g := on(t, f, []keyring.Key{newKey}, mfaKey)
+		login(t, g)
+		if got := stored(t, g); !bytes.HasPrefix(got, keyedHeader) {
+			t.Fatalf("secret not resealed under %s: %x", newKey.ID, got[:min(len(got), 10)])
+		}
+		// The legacy key can go now.
+		login(t, on(t, f, []keyring.Key{newKey}, nil))
+	})
+
+	t.Run("without the key that sealed it, the factor fails closed", func(t *testing.T) {
+		f := newMFAFixture(t, nil)
+		f.enroll(t)
+		g := on(t, f, []keyring.Key{newKey}, nil)
+		if _, err := g.svc.Login(ctx, pwLogin("admin@example.com", adminPW, session.ModeCookie)); !errors.Is(err, iam.ErrMFARequired) {
+			t.Fatalf("Login = %v, want the MFA challenge", err)
+		}
+		ch := g.challenge(t, session.ModeCookie)
+		if _, err := g.m.CompleteMFA(ctx, iam.MFARequest{Challenge: ch, Code: g.code()}); err == nil {
+			t.Fatal("a factor sealed under a removed key was accepted")
+		}
+	})
+
+	t.Run("a pending factor moves when it is confirmed", func(t *testing.T) {
+		f := newMFAFixture(t, nil)
+		e, err := f.m.BeginTOTPEnrollment(ctx, "s-admin", "admin@example.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.secret, _ = mfa.DecodeSecret(e.Secret)
+		g := on(t, f, []keyring.Key{newKey}, mfaKey)
+		if _, err := g.m.ConfirmTOTPEnrollment(ctx, "s-admin", g.code()); err != nil {
+			t.Fatal(err)
+		}
+		if got := stored(t, g); !bytes.HasPrefix(got, keyedHeader) {
+			t.Fatal("confirmed factor not resealed")
+		}
+	})
+
+	t.Run("ResealTOTP", func(t *testing.T) {
+		f := newMFAFixture(t, nil)
+		f.enroll(t)
+		g := on(t, f, []keyring.Key{newKey}, mfaKey)
+		keys := g.svc.(iam.MFAKeys)
+		if moved, err := keys.ResealTOTP(ctx, "s-admin"); !moved || err != nil {
+			t.Fatalf("first reseal = %v, %v", moved, err)
+		}
+		if moved, err := keys.ResealTOTP(ctx, "s-admin"); moved || err != nil {
+			t.Fatalf("second reseal = %v, %v", moved, err)
+		}
+		if moved, err := keys.ResealTOTP(ctx, "nobody"); moved || err != nil {
+			t.Fatalf("no factor = %v, %v", moved, err)
+		}
+		before := stored(t, g)
+		if tf, _ := g.store.GetTOTP(ctx, "s-admin"); tf.LastStep == 0 || len(tf.RecoveryCodes) != mfa.RecoveryCodeCount {
+			t.Fatalf("reseal changed the rest of the factor: %+v", tf)
+		}
+		login(t, on(t, f, []keyring.Key{newKey}, nil))
+		if !bytes.Equal(before, stored(t, g)) {
+			t.Fatal("a factor already on the active key was resealed again")
+		}
+
+		h := newMFAFixture(t, func(c *iam.Config) { c.MFA.Store = storeOnly{memstore.NewMFA()} })
+		if _, err := h.svc.(iam.MFAKeys).ResealTOTP(ctx, "s-admin"); !errors.Is(err, iam.ErrMFAResealUnsupported) {
+			t.Fatalf("store without SecretResealer = %v", err)
+		}
+		if _, err := newFixture(t, nil).svc.(iam.MFAKeys).ResealTOTP(ctx, "s-admin"); !errors.Is(err, iam.ErrMFANotConfigured) {
+			t.Fatalf("MFA off = %v", err)
+		}
+	})
+
+	t.Run("a store without SecretResealer keeps working on the old key", func(t *testing.T) {
+		store := memstore.NewMFA()
+		f := newMFAFixture(t, func(c *iam.Config) { c.MFA.Store = storeOnly{store} })
+		f.store = store
+		f.enroll(t)
+		g := newMFAFixture(t, func(c *iam.Config) {
+			c.MFA.Store, c.MFA.Keys, c.MFA.Key = storeOnly{store}, []keyring.Key{newKey}, mfaKey
+			c.Now = f.clock.Now
+		})
+		g.store, g.clock, g.secret = store, f.clock, f.secret
+		login(t, g)
+		login(t, g)
+		if got := stored(t, g); bytes.HasPrefix(got, keyedHeader) {
+			t.Fatal("resealed without an atomic swap")
+		}
+	})
+}
+
+func TestMFAKeysConfig(t *testing.T) {
+	f := newFixture(t, nil)
+	base := iam.Config{Providers: []provider.AuthProvider{fakeOIDC{}}, Users: f.users, Sessions: memstore.NewSessions(), Policy: adminOnly{}}
+	good := keyring.Key{ID: "k1", Secret: mfaKey}
+	for name, tc := range map[string]struct {
+		c  iam.MFAConfig
+		ok bool
+	}{
+		"keys only":          {iam.MFAConfig{Keys: []keyring.Key{good}, Issuer: "x"}, true},
+		"keys and legacy":    {iam.MFAConfig{Keys: []keyring.Key{good}, Key: mfaKey, Issuer: "x"}, true},
+		"neither":            {iam.MFAConfig{Issuer: "x"}, false},
+		"short key in Keys":  {iam.MFAConfig{Keys: []keyring.Key{{ID: "k1", Secret: []byte("short")}}, Issuer: "x"}, false},
+		"short legacy, keys": {iam.MFAConfig{Keys: []keyring.Key{good}, Key: []byte("short"), Issuer: "x"}, false},
+		"duplicate IDs":      {iam.MFAConfig{Keys: []keyring.Key{good, good}, Issuer: "x"}, false},
+		"bad ID":             {iam.MFAConfig{Keys: []keyring.Key{{ID: "a b", Secret: mfaKey}}, Issuer: "x"}, false},
+	} {
+		cfg := base
+		cfg.MFA = tc.c
+		cfg.MFA.Store = memstore.NewMFA()
+		if _, err := iam.New(cfg); (err == nil) != tc.ok {
+			t.Errorf("%s: err = %v, want ok = %v", name, err, tc.ok)
 		}
 	}
 }

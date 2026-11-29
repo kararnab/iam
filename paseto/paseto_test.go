@@ -181,3 +181,26 @@ func FuzzVerify(f *testing.F) {
 		}
 	})
 }
+
+func TestNotAfter(t *testing.T) {
+	for _, k := range []keys.Key{localKey("l", "x"), publicKey("p")} {
+		k.NotAfter = t0.Add(time.Hour)
+		kp := keys.NewMemoryProvider(k)
+		tok := issue(t, kp, cfgAt(t0), token.Claims{SubjectID: "u"})
+		v, _ := NewVerifier(kp, cfgAt(t0.Add(30*time.Second)))
+		if _, err := v.Verify(ctx, tok); err != nil {
+			t.Fatalf("%s before NotAfter: %v", k.Alg, err)
+		}
+		longLived := cfgAt(t0.Add(59 * time.Minute))
+		longLived.TTL = 2 * time.Hour
+		long := issue(t, kp, longLived, token.Claims{SubjectID: "u"})
+		late, _ := NewVerifier(kp, cfgAt(t0.Add(time.Hour)))
+		if _, err := late.Verify(ctx, long); !errors.Is(err, token.ErrInvalidToken) {
+			t.Fatalf("%s after NotAfter: %v", k.Alg, err)
+		}
+		i, _ := NewIssuer(kp, cfgAt(t0.Add(time.Hour)))
+		if _, err := i.Issue(ctx, token.Claims{SubjectID: "u"}); err == nil {
+			t.Fatalf("%s issued with a retired active key", k.Alg)
+		}
+	}
+}

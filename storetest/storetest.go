@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -580,6 +581,58 @@ func MFA(t *testing.T, newStore func(t *testing.T) mfa.Store) {
 		wg.Wait()
 		if wins != 1 {
 			t.Fatalf("%d concurrent uses won", wins)
+		}
+	})
+
+	t.Run("reseal swaps only the secret, only from the expected value", func(t *testing.T) {
+		s := newStore(t)
+		r, ok := s.(mfa.SecretResealer)
+		if !ok {
+			t.Skip("store does not implement mfa.SecretResealer")
+		}
+		_ = s.PutTOTP(ctx, factor("alice"))
+		_ = s.PutTOTP(ctx, factor("bob"))
+		_, _ = s.AdvanceTOTP(ctx, "alice", 150)
+		_, _ = s.UseRecoveryCode(ctx, "alice", h("aaaaa-aaaaa"))
+
+		if ok, err := r.ResealTOTP(ctx, "alice", []byte("not-the-secret"), []byte("new")); ok || err != nil {
+			t.Fatalf("wrong old value = %v, %v", ok, err)
+		}
+		if ok, err := r.ResealTOTP(ctx, "nobody", []byte("sealed-secret"), []byte("new")); ok || err != nil {
+			t.Fatalf("unknown subject = %v, %v", ok, err)
+		}
+		if ok, err := r.ResealTOTP(ctx, "alice", []byte("sealed-secret"), []byte("resealed")); !ok || err != nil {
+			t.Fatalf("reseal = %v, %v", ok, err)
+		}
+		got, _ := s.GetTOTP(ctx, "alice")
+		if string(got.Secret) != "resealed" || !got.Confirmed || got.LastStep != 150 ||
+			len(got.RecoveryCodes) != 1 || !bytes.Equal(got.RecoveryCodes[0], h("bbbbb-bbbbb")) {
+			t.Fatalf("after reseal = %+v", got)
+		}
+		if ok, _ := r.ResealTOTP(ctx, "alice", []byte("sealed-secret"), []byte("again")); ok {
+			t.Fatal("reseal from a stale old value accepted")
+		}
+		if bob, _ := s.GetTOTP(ctx, "bob"); string(bob.Secret) != "sealed-secret" {
+			t.Fatal("another subject's secret changed")
+		}
+
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		wins := 0
+		for i := range 10 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if ok, _ := r.ResealTOTP(ctx, "bob", []byte("sealed-secret"), []byte("resealed-"+strconv.Itoa(i))); ok {
+					mu.Lock()
+					wins++
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		if wins != 1 {
+			t.Fatalf("%d concurrent reseals won", wins)
 		}
 	})
 }

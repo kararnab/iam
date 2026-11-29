@@ -10,6 +10,7 @@ import (
 
 	"github.com/kararnab/iam/v2/audit"
 	"github.com/kararnab/iam/v2/invite"
+	"github.com/kararnab/iam/v2/keyring"
 	"github.com/kararnab/iam/v2/metrics"
 	"github.com/kararnab/iam/v2/mfa"
 	"github.com/kararnab/iam/v2/onetime"
@@ -109,9 +110,19 @@ type MFAConfig struct {
 	// Store keeps each subject's TOTP factor.
 	Store mfa.Store
 
-	// Key seals TOTP secrets at rest and login challenges; at least 32
-	// bytes. Changing it makes every enrolled factor unusable, so keep it
-	// with your other long-lived secrets.
+	// Keys seal TOTP secrets at rest and login challenges, and can be
+	// rotated: Keys[0] seals, every key opens. To rotate, put a new key
+	// first and keep the old ones. Each factor moves to the new key the
+	// next time a code is checked against it (when Store implements
+	// mfa.SecretResealer, as memstore and pgstore do), or at once with
+	// MFAKeys.ResealTOTP. Remove an old key only once no factor uses it.
+	// keyring.Key has the rules for IDs and secrets.
+	Keys []keyring.Key
+
+	// Key is the single key of releases before Keys: at least 32 bytes.
+	// Factors sealed under it keep opening while it is set; with Keys empty
+	// it also seals, exactly as before. Changing or removing it before
+	// every factor has moved to Keys makes those factors unusable.
 	Key []byte
 
 	// Issuer names your application in authenticator apps. Required.
@@ -345,8 +356,11 @@ func (c *MFAConfig) validate() error {
 	if c.Store == nil {
 		return nil
 	}
-	if len(c.Key) < 32 {
-		return errors.New("iam: MFA.Key must be at least 32 bytes")
+	if len(c.Keys) == 0 && len(c.Key) < 32 {
+		return errors.New("iam: MFA.Key must be at least 32 bytes (or set MFA.Keys)")
+	}
+	if _, err := keyring.New(c.Keys, c.Key); err != nil {
+		return fmt.Errorf("iam: MFA: %w", err)
 	}
 	if strings.TrimSpace(c.Issuer) == "" {
 		return errors.New("iam: MFA.Issuer is required")

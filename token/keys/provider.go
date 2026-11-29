@@ -10,6 +10,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // Alg names the algorithm a key is pinned to. A key is only ever used with
@@ -36,6 +37,16 @@ type Key struct {
 	Secret     []byte             // symmetric key material (HS256, PASETO local)
 	PrivateKey ed25519.PrivateKey // EdDSA signing key
 	PublicKey  ed25519.PublicKey  // EdDSA verification key
+
+	// NotAfter, when set, retires the key at that time: from then on it
+	// neither issues nor verifies tokens, and PublicJWKS leaves it out,
+	// even if the provider still holds it. Zero means no limit.
+	NotAfter time.Time
+}
+
+// RetiredAt reports whether k is past its NotAfter at t.
+func (k Key) RetiredAt(t time.Time) bool {
+	return !k.NotAfter.IsZero() && !t.Before(k.NotAfter)
 }
 
 // ValidateForJWT reports whether k is usable for JWT signing (sign=true)

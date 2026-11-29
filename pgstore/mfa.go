@@ -12,7 +12,16 @@ import (
 // MFA implements mfa.Store.
 type MFA struct{ db DB }
 
-var _ mfa.Store = (*MFA)(nil)
+var (
+	_ mfa.Store          = (*MFA)(nil)
+	_ mfa.SecretResealer = (*MFA)(nil)
+)
+
+// ResealTOTP implements mfa.SecretResealer with a single conditional UPDATE.
+func (s *MFA) ResealTOTP(ctx context.Context, subjectID string, old, sealed []byte) (bool, error) {
+	tag, err := s.db.Exec(ctx, `UPDATE iam_mfa_totp SET secret = $3 WHERE subject_id = $1 AND secret = $2`, subjectID, old, sealed)
+	return err == nil && tag.RowsAffected() == 1, err
+}
 
 // NewMFA returns an MFA store.
 func NewMFA(db DB) *MFA { return &MFA{db: db} }

@@ -15,7 +15,22 @@ type MFA struct {
 	totp map[string]*mfa.TOTP
 }
 
-var _ mfa.Store = (*MFA)(nil)
+var (
+	_ mfa.Store          = (*MFA)(nil)
+	_ mfa.SecretResealer = (*MFA)(nil)
+)
+
+// ResealTOTP implements mfa.SecretResealer.
+func (m *MFA) ResealTOTP(_ context.Context, subjectID string, old, sealed []byte) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.totp[subjectID]
+	if !ok || !bytes.Equal(t.Secret, old) {
+		return false, nil
+	}
+	t.Secret = slices.Clone(sealed)
+	return true, nil
+}
 
 // NewMFA returns an empty MFA store.
 func NewMFA() *MFA { return &MFA{totp: make(map[string]*mfa.TOTP)} }

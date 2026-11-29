@@ -71,6 +71,29 @@ func (p *MemoryProvider) Rotate(newKey Key) error {
 	return nil
 }
 
+// ErrUnknownKey is returned by Revoke for a key ID the provider does not
+// hold.
+var ErrUnknownKey = errors.New("keys: unknown key ID")
+
+// Revoke removes one old key at once, so tokens it signed stop verifying
+// on the next call. The active key cannot be revoked: Rotate to a new key
+// first, then revoke the old one.
+func (p *MemoryProvider) Revoke(id string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if id == p.active.ID {
+		return errors.New("keys: the active key cannot be revoked; rotate first")
+	}
+	for i, k := range p.old {
+		if k.ID == id {
+			p.old = append(p.old[:i:i], p.old[i+1:]...)
+			return nil
+		}
+	}
+	return ErrUnknownKey
+}
+
 // Prune removes old keys beyond retention count.
 //
 // Call this AFTER rotation window expires.

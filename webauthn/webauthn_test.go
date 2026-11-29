@@ -16,6 +16,7 @@ import (
 	"github.com/fxamacker/cbor/v2"
 
 	"github.com/kararnab/iam/v2"
+	"github.com/kararnab/iam/v2/keyring"
 	"github.com/kararnab/iam/v2/memstore"
 	"github.com/kararnab/iam/v2/policy"
 	"github.com/kararnab/iam/v2/provider"
@@ -404,5 +405,45 @@ func TestNewValidates(t *testing.T) {
 	}
 	if p, err := New(good); err != nil || p.Name() != "passkey" {
 		t.Fatalf("good = %v, %v", p, err)
+	}
+}
+
+func TestStateKeyRotation(t *testing.T) {
+	legacy := []byte("a WebAuthn state key of 32 bytes")
+	newKey := keyring.Key{ID: "2026-12", Secret: []byte("a rotated WebAuthn state key 32b")}
+	mk := func(t *testing.T, keys []keyring.Key, key []byte) *Provider {
+		t.Helper()
+		p, err := New(Config{
+			RPID: rpID, RPDisplayName: "x", RPOrigins: []string{origin},
+			Credentials: memstore.NewPasskeys(), Identities: memstore.NewUsers(), Keys: keys, Key: key,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	before := mk(t, nil, legacy)
+	during := mk(t, []keyring.Key{newKey}, legacy)
+	after := mk(t, []keyring.Key{newKey}, nil)
+
+	_, oldState, err := before.BeginLogin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := during.open(oldState, kindLogin); err != nil {
+		t.Fatalf("state from before the rotation: %v", err)
+	}
+	if _, err := after.open(oldState, kindLogin); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("legacy state after removing the legacy key: %v", err)
+	}
+	_, newState, _ := during.BeginLogin(ctx)
+	if _, err := after.open(newState, kindLogin); err != nil {
+		t.Fatalf("state sealed under the new key: %v", err)
+	}
+	if _, err := before.open(newState, kindLogin); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("new state opened without the new key: %v", err)
+	}
+	if _, err := during.open(newState, kindRegister); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("login state opened as registration state: %v", err)
 	}
 }

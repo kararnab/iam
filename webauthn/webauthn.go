@@ -19,11 +19,6 @@ package webauthn
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/hmac"
-	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -35,6 +30,7 @@ import (
 	gowebauthn "github.com/go-webauthn/webauthn/webauthn"
 
 	"github.com/kararnab/iam/v2"
+	"github.com/kararnab/iam/v2/keyring"
 	"github.com/kararnab/iam/v2/passkey"
 	"github.com/kararnab/iam/v2/provider"
 )
@@ -77,8 +73,14 @@ type Config struct {
 	// as iam.Config.Users.
 	Identities iam.IdentityStore
 
-	// Key seals ceremony state; at least 32 bytes. Give every instance the
-	// same key.
+	// Keys seal ceremony state, and can be rotated: Keys[0] seals, every
+	// key opens. Give every instance the same keys. After rotating, keep
+	// the old key for Timeout (ceremonies under way), then remove it.
+	// keyring.Key has the rules for IDs and secrets.
+	Keys []keyring.Key
+
+	// Key is the single key of releases before Keys: at least 32 bytes. It
+	// opens state while set, and seals when Keys is empty.
 	Key []byte
 
 	// Timeout bounds a ceremony. Default 5 minutes, max 15 minutes.
@@ -94,7 +96,8 @@ type Provider struct {
 	w          *gowebauthn.WebAuthn
 	creds      passkey.Store
 	identities iam.IdentityStore
-	aead       cipher.AEAD
+	keys       *keyring.Ring
+	label      string
 	timeout    time.Duration
 	now        func() time.Time
 }
@@ -109,8 +112,12 @@ func New(cfg Config) (*Provider, error) {
 	if cfg.RPID == "" || cfg.RPDisplayName == "" || len(cfg.RPOrigins) == 0 {
 		return nil, errors.New("webauthn: RPID, RPDisplayName and RPOrigins are required")
 	}
-	if len(cfg.Key) < 32 {
-		return nil, errors.New("webauthn: Key must be at least 32 bytes")
+	if len(cfg.Keys) == 0 && len(cfg.Key) < 32 {
+		return nil, errors.New("webauthn: Key must be at least 32 bytes (or set Keys)")
+	}
+	ring, err := keyring.New(cfg.Keys, cfg.Key)
+	if err != nil {
+		return nil, fmt.Errorf("webauthn: %w", err)
 	}
 	if cfg.Name == "" {
 		cfg.Name = DefaultName
@@ -142,19 +149,9 @@ func New(cfg Config) (*Provider, error) {
 		return nil, fmt.Errorf("webauthn: %w", err)
 	}
 
-	mac := hmac.New(sha256.New, cfg.Key)
-	mac.Write([]byte("iam-webauthn-state-v1:" + cfg.Name))
-	block, err := aes.NewCipher(mac.Sum(nil))
-	if err != nil {
-		return nil, err
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
 	return &Provider{
 		name: cfg.Name, w: w, creds: cfg.Credentials, identities: cfg.Identities,
-		aead: aead, timeout: cfg.Timeout, now: cfg.Now,
+		keys: ring, label: "iam-webauthn-state-v1:" + cfg.Name, timeout: cfg.Timeout, now: cfg.Now,
 	}, nil
 }
 
@@ -187,9 +184,11 @@ func (p *Provider) seal(st state) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	nonce := make([]byte, p.aead.NonceSize())
-	_, _ = rand.Read(nonce)
-	return base64.RawURLEncoding.EncodeToString(p.aead.Seal(nonce, nonce, plain, []byte(st.Kind))), nil
+	sealed, err := p.keys.Seal(p.label, plain, []byte(st.Kind))
+	if err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(sealed), nil
 }
 
 func (p *Provider) open(s, kind string) (*state, error) {
@@ -197,11 +196,10 @@ func (p *Provider) open(s, kind string) (*state, error) {
 		return nil, ErrInvalidState
 	}
 	sealed, err := base64.RawURLEncoding.DecodeString(s)
-	n := p.aead.NonceSize()
-	if err != nil || len(sealed) < n {
+	if err != nil {
 		return nil, ErrInvalidState
 	}
-	plain, err := p.aead.Open(nil, sealed[:n], sealed[n:], []byte(kind))
+	plain, _, err := p.keys.Open(p.label, sealed, []byte(kind))
 	if err != nil {
 		return nil, ErrInvalidState
 	}

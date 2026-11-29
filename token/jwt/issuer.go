@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/kararnab/iam/v2/token"
 	"github.com/kararnab/iam/v2/token/keys"
@@ -50,6 +51,9 @@ func (i *Issuer) Issue(
 	k := i.keys.ActiveKey()
 	if err := k.ValidateForJWT(true); err != nil {
 		return "", err
+	}
+	if k.RetiredAt(i.cfg.Now()) {
+		return "", fmt.Errorf("jwt: active key %q is past its NotAfter; rotate to a new key", k.ID)
 	}
 
 	now := i.cfg.Now().Unix()

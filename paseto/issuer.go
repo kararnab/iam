@@ -129,6 +129,9 @@ func (i *Issuer) Issue(ctx context.Context, claims token.Claims) (string, error)
 	if err := validate(k, true); err != nil {
 		return "", err
 	}
+	if k.RetiredAt(i.cfg.Now()) {
+		return "", fmt.Errorf("paseto: active key %q is past its NotAfter; rotate to a new key", k.ID)
+	}
 
 	now := i.cfg.Now()
 	t := pasetolib.NewToken()

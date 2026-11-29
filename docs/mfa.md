@@ -8,7 +8,7 @@ svc, _ := iam.New(iam.Config{
     // ...
     MFA: iam.MFAConfig{
         Store:  memstore.NewMFA(), // or pgstore.NewMFA(pool)
-        Key:    mfaKey,            // >= 32 bytes, long-lived: seals TOTP secrets
+        Keys:   []keyring.Key{{ID: "2026-12", Secret: mfaKey}}, // >= 32 bytes, long-lived: seals TOTP secrets
         Issuer: "My App",          // shown in authenticator apps
     },
 })
@@ -86,11 +86,38 @@ auth.StartSession(w, res) // res.Session.MFA is true
 ## Secrets at rest
 
 The raw TOTP secret is shown once, at enrollment. IAM seals it with a key
-derived from `MFA.Key` (AES-GCM, bound to the subject ID) before it reaches
-the store, so a database leak does not reveal it, and a sealed secret
-copied to another subject does not open. Changing `MFA.Key` makes every
-enrolled factor unusable: users would need recovery codes or an
-administrator's `DisableTOTP`.
+derived from the active MFA key (AES-256-GCM, bound to the subject ID)
+before it reaches the store. A database leak doesn't reveal it, and a
+sealed secret copied to another subject doesn't open.
+
+### Rotating the MFA key
+
+`MFA.Keys[0]` seals and every key in `MFA.Keys` opens. Each sealed secret
+names its key. To rotate:
+
+1. Put the new key first and keep the old ones:
+   `Keys: []keyring.Key{{ID: "2027-01", Secret: next}, {ID: "2026-12", Secret: current}}`.
+2. Factors move to the new key on their own after their next accepted
+   code. To move them all at once, call `ResealTOTP` for every subject with
+   a factor (`svcs.MFAKeys.ResealTOTP(ctx, subjectID)`, or
+   `svc.(iam.MFAKeys)`). Your application knows its subjects, so it runs
+   that loop.
+3. Once every factor has moved, remove the old key.
+
+Moving a factor needs a store that implements `mfa.SecretResealer`, an
+atomic swap of the secret alone; `memstore.MFA` and `pgstore.MFA` do. With
+a store that doesn't, factors keep working on their old key, so that key
+has to stay.
+
+**Coming from v2.4.0:** `MFA.Key` is the legacy key. Keep it set and add
+`MFA.Keys`; factors sealed under `MFA.Key` keep opening and move as above.
+Remove `MFA.Key` only after they all have. With only `MFA.Key` set,
+nothing changes. Once `Keys` is set, new values use a format v2.4.0 can't
+open.
+
+A factor whose key is missing from both fails closed. The code is
+refused, and the user needs recovery codes or an administrator's
+`DisableTOTP`.
 
 ## Stores
 

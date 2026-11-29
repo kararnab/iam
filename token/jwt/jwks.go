@@ -33,11 +33,13 @@ type JWKS struct {
 }
 
 // PublicJWKS returns the public keys of kp's EdDSA verification keys, active
-// key first. HS256 secrets and private keys are never included.
+// key first. HS256 secrets, private keys and keys past their NotAfter are
+// never included.
 func PublicJWKS(kp keys.Provider) JWKS {
 	set := JWKS{Keys: []JWK{}}
+	now := time.Now()
 	for _, k := range kp.VerificationKeys() {
-		if k.Alg != keys.EdDSA || k.ID == "" || len(k.PublicKey) != ed25519.PublicKeySize {
+		if k.Alg != keys.EdDSA || k.ID == "" || len(k.PublicKey) != ed25519.PublicKeySize || k.RetiredAt(now) {
 			continue
 		}
 		set.Keys = append(set.Keys, JWK{
@@ -94,6 +96,13 @@ type RemoteKeysConfig struct {
 	// AllowHTTP permits a plain-HTTP URL. Only for tests and local
 	// development: keys fetched over HTTP can be replaced in transit.
 	AllowHTTP bool
+
+	// MaxStale, when set, bounds how long the last fetched set is trusted
+	// while fetches keep failing. Past it, no key verifies (fail closed)
+	// until a fetch succeeds, so a key the issuer withdrew cannot be kept
+	// alive by blocking the fetch. It must exceed RefreshInterval. Zero
+	// keeps the last set indefinitely, as before.
+	MaxStale time.Duration
 }
 
 // maxJWKSSize bounds a fetched key set.
@@ -107,12 +116,14 @@ const maxJWKSSize = 64 << 10
 // so RemoteKeys cannot be used to issue tokens. A token with an unknown key
 // ID triggers a fetch, at most once per MinRefreshInterval; the cached set
 // is also refreshed in the background once it is older than
-// RefreshInterval. A failed fetch keeps the previous set.
+// RefreshInterval. A failed fetch keeps the previous set, for at most
+// MaxStale when that is set.
 type RemoteKeys struct {
-	url    string
-	client *http.Client
-	every  time.Duration
-	min    time.Duration
+	url      string
+	client   *http.Client
+	every    time.Duration
+	min      time.Duration
+	maxStale time.Duration
 
 	mu        sync.RWMutex
 	keys      []keys.Key
@@ -142,7 +153,10 @@ func NewRemoteKeys(ctx context.Context, jwksURL string, cfg RemoteKeysConfig) (*
 	if cfg.MinRefreshInterval <= 0 {
 		cfg.MinRefreshInterval = time.Minute
 	}
-	r := &RemoteKeys{url: jwksURL, client: cfg.HTTPClient, every: cfg.RefreshInterval, min: cfg.MinRefreshInterval}
+	if cfg.MaxStale < 0 || (cfg.MaxStale > 0 && cfg.MaxStale <= cfg.RefreshInterval) {
+		return nil, errors.New("jwt: MaxStale must be zero or greater than RefreshInterval")
+	}
+	r := &RemoteKeys{url: jwksURL, client: cfg.HTTPClient, every: cfg.RefreshInterval, min: cfg.MinRefreshInterval, maxStale: cfg.MaxStale}
 	if err := r.Refresh(ctx); err != nil {
 		return nil, err
 	}
@@ -153,16 +167,26 @@ func NewRemoteKeys(ctx context.Context, jwksURL string, cfg RemoteKeysConfig) (*
 // verify, they never sign.
 func (r *RemoteKeys) ActiveKey() keys.Key { return keys.Key{} }
 
-// VerificationKeys implements keys.Provider.
+// VerificationKeys implements keys.Provider. Past MaxStale it returns no
+// keys.
 func (r *RemoteKeys) VerificationKeys() []keys.Key {
 	r.mu.RLock()
-	out := append([]keys.Key(nil), r.keys...)
+	out := r.usable()
 	stale := time.Since(r.fetchedAt) > r.every
 	r.mu.RUnlock()
 	if stale {
 		r.refreshInBackground()
 	}
 	return out
+}
+
+// usable returns a copy of the cached keys, or none past MaxStale. The
+// caller holds r.mu.
+func (r *RemoteKeys) usable() []keys.Key {
+	if r.maxStale > 0 && time.Since(r.fetchedAt) > r.maxStale {
+		return nil
+	}
+	return append([]keys.Key(nil), r.keys...)
 }
 
 // FindKey implements keys.Finder: an unknown key ID causes a fetch (rate
@@ -184,7 +208,7 @@ func (r *RemoteKeys) FindKey(id string) (keys.Key, bool) {
 	_ = r.Refresh(ctx)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for _, k := range r.keys {
+	for _, k := range r.usable() {
 		if k.ID == id {
 			return k, true
 		}

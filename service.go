@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/kararnab/iam/v2/audit"
+	"github.com/kararnab/iam/v2/keyring"
 	"github.com/kararnab/iam/v2/metrics"
 	"github.com/kararnab/iam/v2/policy"
 	"github.com/kararnab/iam/v2/provider"
@@ -24,6 +25,7 @@ type service struct {
 	cfg       Config
 	providers map[string]provider.AuthProvider
 	sessions  *session.Manager
+	mfaKeys   *keyring.Ring // nil unless MFA is configured
 }
 
 // New returns the default Service.
@@ -39,7 +41,13 @@ func New(cfg Config) (Service, error) {
 	for _, p := range cfg.Providers {
 		providers[p.Name()] = p
 	}
-	return &service{cfg: cfg, providers: providers, sessions: sessions}, nil
+	s := &service{cfg: cfg, providers: providers, sessions: sessions}
+	if cfg.MFA.Store != nil {
+		if s.mfaKeys, err = keyring.New(cfg.MFA.Keys, cfg.MFA.Key); err != nil {
+			return nil, fmt.Errorf("iam: MFA: %w", err)
+		}
+	}
+	return s, nil
 }
 
 func (s *service) audit(ctx context.Context, e audit.Event) {

@@ -14,6 +14,7 @@ type Services struct {
 	Service
 	Recovery    Recovery
 	MFA         MFA
+	MFAKeys     MFAKeys
 	Passwords   Passwords
 	InviteAdmin InviteAdmin
 }
@@ -31,5 +32,5 @@ func NewServices(cfg Config) (*Services, error) {
 		return nil, err
 	}
 	s := svc.(*service)
-	return &Services{Service: s, Recovery: s, MFA: s, Passwords: s, InviteAdmin: s}, nil
+	return &Services{Service: s, Recovery: s, MFA: s, MFAKeys: s, Passwords: s, InviteAdmin: s}, nil
 }

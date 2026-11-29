@@ -2,11 +2,6 @@ package iam
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/hmac"
-	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -95,6 +90,51 @@ type MFA interface {
 	RegenerateRecoveryCodes(ctx context.Context, subjectID string) ([]string, error)
 }
 
+// ErrMFAResealUnsupported is returned by MFAKeys.ResealTOTP when
+// MFA.Store does not implement mfa.SecretResealer.
+var ErrMFAResealUnsupported = errors.New("iam: the MFA store cannot reseal secrets (mfa.SecretResealer)")
+
+// MFAKeys manages the keys that seal TOTP secrets (MFAConfig.Keys). The
+// Service returned by New implements it; NewServices exposes it typed.
+type MFAKeys interface {
+	// ResealTOTP moves the subject's TOTP secret to the active key,
+	// MFA.Keys[0], when it is sealed under another key. It reports whether
+	// it changed anything; a subject without a factor is (false, nil).
+	// Before removing an old key, run it for every subject with a factor
+	// (factors also move on their own the next time a code is checked).
+	// It needs a store implementing mfa.SecretResealer, otherwise
+	// ErrMFAResealUnsupported.
+	ResealTOTP(ctx context.Context, subjectID string) (bool, error)
+}
+
+var _ MFAKeys = (*service)(nil)
+
+func (s *service) ResealTOTP(ctx context.Context, subjectID string) (bool, error) {
+	store := s.cfg.MFA.Store
+	if store == nil {
+		return false, ErrMFANotConfigured
+	}
+	if _, ok := store.(mfa.SecretResealer); !ok {
+		return false, ErrMFAResealUnsupported
+	}
+	f, err := store.GetTOTP(ctx, subjectID)
+	switch {
+	case errors.Is(err, mfa.ErrNotFound):
+		return false, nil
+	case err != nil:
+		return false, unavailableErr(err)
+	}
+	secret, stale, err := s.openSecret(f)
+	if err != nil || !stale {
+		return false, err
+	}
+	moved, err := s.resealSecret(ctx, f, secret)
+	if err != nil {
+		return false, unavailableErr(err)
+	}
+	return moved, nil
+}
+
 // TOTPEnrollment is returned by BeginTOTPEnrollment. Secret is shown to
 // the user once; it has no JSON encoding on purpose.
 type TOTPEnrollment struct {
@@ -119,37 +159,43 @@ type mfaChallenge struct {
 	Expires   int64        `json:"e"`
 }
 
-// mfaAEAD returns AES-GCM keyed for one purpose from MFA.Key.
-func (s *service) mfaAEAD(purpose string) (cipher.AEAD, error) {
-	mac := hmac.New(sha256.New, s.cfg.MFA.Key)
-	mac.Write([]byte("iam-mfa-" + purpose + "-v1"))
-	block, err := aes.NewCipher(mac.Sum(nil))
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCM(block)
-}
+// mfaLabel is the key-derivation label for one purpose. It is the label
+// v2.4.0 used with MFA.Key, so values sealed then still open.
+func mfaLabel(purpose string) string { return "iam-mfa-" + purpose + "-v1" }
 
 func (s *service) seal(purpose string, plain, aad []byte) ([]byte, error) {
-	aead, err := s.mfaAEAD(purpose)
-	if err != nil {
-		return nil, err
-	}
-	nonce := make([]byte, aead.NonceSize())
-	_, _ = rand.Read(nonce)
-	return aead.Seal(nonce, nonce, plain, aad), nil
+	return s.mfaKeys.Seal(mfaLabel(purpose), plain, aad)
 }
 
 func (s *service) open(purpose string, sealed, aad []byte) ([]byte, error) {
-	aead, err := s.mfaAEAD(purpose)
+	plain, _, err := s.mfaKeys.Open(mfaLabel(purpose), sealed, aad)
+	return plain, err
+}
+
+// openSecret opens a factor's TOTP secret. stale reports that it is not
+// sealed under the active key (see resealSecret).
+func (s *service) openSecret(f *mfa.TOTP) (secret []byte, stale bool, err error) {
+	secret, stale, err = s.mfaKeys.Open(mfaLabel("secret"), f.Secret, []byte(f.SubjectID))
 	if err != nil {
-		return nil, err
+		return nil, false, fmt.Errorf("iam: open TOTP secret (is the key that sealed it missing from MFA.Keys / MFA.Key?): %w", err)
 	}
-	n := aead.NonceSize()
-	if len(sealed) < n {
-		return nil, errors.New("iam: sealed value too short")
+	return secret, stale, nil
+}
+
+// resealSecret moves a factor's secret to the active key, if the store can
+// swap it atomically (mfa.SecretResealer). It reports whether it did. A
+// plain PutTOTP is never used here: it could undo a concurrent AdvanceTOTP
+// or bring back a recovery code used in between.
+func (s *service) resealSecret(ctx context.Context, f *mfa.TOTP, secret []byte) (bool, error) {
+	r, ok := s.cfg.MFA.Store.(mfa.SecretResealer)
+	if !ok {
+		return false, nil
 	}
-	return aead.Open(nil, sealed[:n], sealed[n:], aad)
+	sealed, err := s.seal("secret", secret, []byte(f.SubjectID))
+	if err != nil {
+		return false, err
+	}
+	return r.ResealTOTP(ctx, f.SubjectID, f.Secret, sealed)
 }
 
 // loginChallenge returns *MFARequiredError when the subject must give a
@@ -251,14 +297,21 @@ func (s *service) ConfirmTOTPEnrollment(ctx context.Context, subjectID, code str
 	if err := s.throttleMFA(ctx, subjectID, ClientInfo{}); err != nil {
 		return nil, err
 	}
-	secret, err := s.open("secret", f.Secret, []byte(subjectID))
+	secret, stale, err := s.openSecret(f)
 	if err != nil {
-		return nil, fmt.Errorf("iam: open TOTP secret (was MFA.Key changed?): %w", err)
+		return nil, err
 	}
 	step, ok := mfa.Validate(secret, code, s.cfg.Now(), s.cfg.MFA.Skew)
 	if !ok {
 		s.failMFA(ctx, subjectID, ClientInfo{}, "invalid_code")
 		return nil, ErrInvalidMFACode
+	}
+	if stale {
+		// The factor is written whole below anyway, so move it to the
+		// active key in the same write.
+		if f.Secret, err = s.seal("secret", secret, []byte(subjectID)); err != nil {
+			return nil, err
+		}
 	}
 	codes, hashes := mfa.NewRecoveryCodes()
 	f.Confirmed, f.LastStep, f.RecoveryCodes = true, step, hashes
@@ -394,9 +447,9 @@ func (s *service) checkCode(ctx context.Context, subjectID, code string, client 
 
 	code = strings.TrimSpace(code)
 	if len(code) == mfa.Digits {
-		secret, err := s.open("secret", f.Secret, []byte(subjectID))
+		secret, stale, err := s.openSecret(f)
 		if err != nil {
-			return "", fmt.Errorf("iam: open TOTP secret (was MFA.Key changed?): %w", err)
+			return "", err
 		}
 		step, ok := mfa.Validate(secret, code, s.cfg.Now(), s.cfg.MFA.Skew)
 		if ok {
@@ -407,6 +460,11 @@ func (s *service) checkCode(ctx context.Context, subjectID, code string, client 
 				return "", unavailableErr(err)
 			}
 			if advanced {
+				if stale {
+					// Best effort: a failure leaves the factor on its old
+					// key, which keeps working, and the next code retries.
+					_, _ = s.resealSecret(ctx, f, secret)
+				}
 				s.succeedMFA(ctx, subjectID, client, "totp")
 				return "totp", nil
 			}
