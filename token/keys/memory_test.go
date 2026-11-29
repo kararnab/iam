@@ -1,6 +1,11 @@
 package keys
 
-import "testing"
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
 
 func TestMemoryProvider(t *testing.T) {
 	k := func(id string) Key { return Key{ID: id, Alg: HS256} }
@@ -55,5 +60,45 @@ func TestMemoryProvider(t *testing.T) {
 				t.Fatal("Find found a missing key")
 			}
 		})
+	}
+}
+
+func TestMemoryProviderRevoke(t *testing.T) {
+	p := NewMemoryProvider(Key{ID: "a", Alg: HS256})
+	_ = p.Rotate(Key{ID: "b", Alg: HS256})
+	_ = p.Rotate(Key{ID: "c", Alg: HS256}) // active c; old b, a
+
+	if err := p.Revoke("c"); err == nil {
+		t.Fatal("revoked the active key")
+	}
+	if err := p.Revoke("nope"); !errors.Is(err, ErrUnknownKey) {
+		t.Fatalf("unknown ID = %v", err)
+	}
+	if err := p.Revoke("b"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := Find(p, "b"); ok {
+		t.Fatal("revoked key still found")
+	}
+	var ids []string
+	for _, k := range p.VerificationKeys() {
+		ids = append(ids, k.ID)
+	}
+	if strings.Join(ids, ",") != "c,a" {
+		t.Fatalf("keys after revoke = %v", ids)
+	}
+	if err := p.Revoke("b"); !errors.Is(err, ErrUnknownKey) {
+		t.Fatalf("second revoke = %v", err)
+	}
+}
+
+func TestRetiredAt(t *testing.T) {
+	t0 := time.Unix(1_800_000_000, 0)
+	if (Key{}).RetiredAt(t0) {
+		t.Fatal("zero NotAfter retired")
+	}
+	k := Key{NotAfter: t0}
+	if k.RetiredAt(t0.Add(-time.Nanosecond)) || !k.RetiredAt(t0) || !k.RetiredAt(t0.Add(time.Hour)) {
+		t.Fatal("RetiredAt boundary")
 	}
 }

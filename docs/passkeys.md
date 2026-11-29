@@ -16,7 +16,7 @@ pk, err := webauthn.New(webauthn.Config{
     RPOrigins:     []string{"https://app.example.com"},
     Credentials:   memstore.NewPasskeys(),            // or pgstore.NewPasskeys(pool)
     Identities:    users,                             // the same store as iam.Config.Users
-    Key:           stateKey,                          // >= 32 bytes, same on every instance
+    Keys:          []keyring.Key{{ID: "2026-12", Secret: stateKey}}, // >= 32 bytes, same on every instance
 })
 svc, _ := iam.New(iam.Config{
     Providers: []provider.AuthProvider{passwords, pk},
@@ -81,10 +81,12 @@ audits them like wrong passwords.
 ## Ceremony state
 
 The challenge and its options are sealed (AES-GCM, key derived from
-`Config.Key` and the provider name, bound to the ceremony kind) into the
+the active key and the provider name, bound to the ceremony kind) into the
 opaque `state`, with a 5-minute expiry (`Timeout`, max 15 minutes). No
-server-side store is needed, and any instance with the same key can finish
-a ceremony. A login state cannot finish a registration and vice versa.
+server-side store is needed, and any instance with the same keys can finish
+a ceremony. A login state cannot finish a registration and vice versa. To
+rotate the state key, put the new key first in `Keys` and remove the old one
+after `Timeout`. `Key` (v2.4.0) is still accepted as the legacy key.
 
 ## Stores
 

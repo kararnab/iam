@@ -35,6 +35,22 @@ kp.Prune(0)
 - `keys.Provider` is an interface: back it with your KMS or Vault.
   `MemoryProvider` is single-process.
 
+### Revoking a key
+
+`Prune` trims old keys by count. To pull one key at once, for example a
+leaked one, use `Revoke`. Tokens it signed stop verifying on the next call:
+
+```go
+kp.Rotate(keys.Key{ID: "2026-12", Alg: keys.HS256, Secret: freshSecret}) // the leaked key can't be active
+kp.Revoke("2026-11")
+```
+
+`keys.Key.NotAfter` retires a key at a set time instead. From then on it
+neither issues nor verifies, even while the provider still holds it, and
+`PublicJWKS` leaves it out. A token signed by a retired key is rejected even
+if its own `exp` is later, so set `NotAfter` at least one TTL after the key
+stops being active.
+
 ## Publishing keys (JWKS)
 
 With `EdDSA` keys, other services can verify your access tokens without
@@ -68,6 +84,11 @@ verifier, _ := jwt.NewVerifier(remote, jwt.Config{Issuer: "auth", Audience: "my-
   Ed25519 signing keys are kept; every key stays pinned to `EdDSA`, so an
   HS256 token is rejected whatever its `kid`.
 - `ActiveKey` is the zero key: `RemoteKeys` cannot issue tokens.
+- `MaxStale` (off by default) bounds how long the last fetched set is
+  trusted while every fetch fails. Past it, no token verifies until a fetch
+  succeeds (fail closed), so someone who can block the fetch can't keep a
+  key the issuer withdrew in use. It must be greater than
+  `RefreshInterval`.
 - Providers can look keys up themselves by implementing `keys.Finder`;
   `keys.Find` (used by both verifiers) prefers it.
 

@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/kararnab/iam/v2/keyring"
 )
 
 // authServer adds an authorization-code grant with PKCE to fakeIssuer.
@@ -326,5 +328,51 @@ func TestNewCodeFlowValidates(t *testing.T) {
 	_, cookie := start(t, f, "")
 	if cookie.Secure || cookie.Name != "iam-oidc-oidc" {
 		t.Fatalf("insecure cookie = %+v", cookie)
+	}
+}
+
+func TestCodeFlowKeyRotation(t *testing.T) {
+	a := newAuthServer(t)
+	newKey := keyring.Key{ID: "2026-12", Secret: []byte("a rotated flow key of 32 bytes!!")}
+	legacyOnly := func(c *CodeFlowConfig) {}
+	rotated := func(c *CodeFlowConfig) { c.Keys = []keyring.Key{newKey} } // Key stays flowKey
+	retired := func(c *CodeFlowConfig) { c.Keys, c.Key = []keyring.Key{newKey}, nil }
+
+	for _, tc := range []struct {
+		name          string
+		startOn, cbOn func(*CodeFlowConfig)
+		ok            bool
+	}{
+		{"sign-in under way across the rotation", legacyOnly, rotated, true},
+		{"rotated flow, rotated callback", rotated, rotated, true},
+		{"rotated flow, legacy key removed", rotated, retired, true},
+		{"legacy cookie after the legacy key is removed", legacyOnly, retired, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, starter := newFlow(t, a, tc.startOn)
+			_, finisher := newFlow(t, a, tc.cbOn)
+			authURL, cookie := start(t, starter, "/")
+			_, _, err := callback(t, finisher, a.authorize(authURL), cookie)
+			if tc.ok && err != nil {
+				t.Fatalf("callback = %v", err)
+			}
+			if !tc.ok && !errors.Is(err, ErrFlowState) {
+				t.Fatalf("callback = %v, want ErrFlowState", err)
+			}
+		})
+	}
+
+	p, _ := newFlow(t, a, nil)
+	for name, bad := range map[string]CodeFlowConfig{
+		"short key in Keys": {RedirectURL: "https://app.example/cb", Keys: []keyring.Key{{ID: "k", Secret: []byte("short")}}},
+		"duplicate IDs":     {RedirectURL: "https://app.example/cb", Keys: []keyring.Key{newKey, newKey}},
+		"neither":           {RedirectURL: "https://app.example/cb"},
+	} {
+		if _, err := NewCodeFlow(p, bad); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if _, err := NewCodeFlow(p, CodeFlowConfig{RedirectURL: "https://app.example/cb", Keys: []keyring.Key{newKey}}); err != nil {
+		t.Errorf("Keys only: %v", err)
 	}
 }

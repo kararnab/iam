@@ -325,3 +325,30 @@ func FuzzVerify(f *testing.F) {
 		}
 	})
 }
+
+func TestNotAfter(t *testing.T) {
+	retiring := hsKey
+	retiring.NotAfter = t0.Add(time.Hour)
+	kp := keys.NewMemoryProvider(retiring)
+
+	tok, err := mustIssuer(t, kp, cfgAt(t0)).Issue(context.Background(), token.Claims{SubjectID: "u"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mustVerifier(t, kp, cfgAt(t0.Add(30*time.Second))).Verify(context.Background(), tok); err != nil {
+		t.Fatalf("before NotAfter: %v", err)
+	}
+	// Past NotAfter the key verifies nothing, even a token not yet expired.
+	longLived := cfgAt(t0.Add(59 * time.Minute))
+	longLived.TTL = 2 * time.Hour
+	long, err := mustIssuer(t, kp, longLived).Issue(context.Background(), token.Claims{SubjectID: "u"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mustVerifier(t, kp, cfgAt(t0.Add(time.Hour))).Verify(context.Background(), long); !errors.Is(err, token.ErrInvalidToken) {
+		t.Fatalf("after NotAfter: %v", err)
+	}
+	if _, err := mustIssuer(t, kp, cfgAt(t0.Add(time.Hour))).Issue(context.Background(), token.Claims{SubjectID: "u"}); err == nil {
+		t.Fatal("issued with a retired active key")
+	}
+}

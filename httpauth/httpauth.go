@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/kararnab/iam/v2"
+	"github.com/kararnab/iam/v2/keyring"
 	"github.com/kararnab/iam/v2/policy"
 	"github.com/kararnab/iam/v2/session"
 )
@@ -64,9 +65,16 @@ type CSRFConfig struct {
 	// provides CSRF protection. Bearer-only middlewares don't need it.
 	Disabled bool
 
-	// Key derives per-session CSRF tokens (HMAC-SHA256). At least 32
-	// bytes. If empty, a random key is generated at startup, so tokens do
-	// not survive restarts and differ between instances.
+	// Keys derive per-session CSRF tokens (HMAC-SHA256) and can be
+	// rotated: Keys[0] issues tokens, every key is accepted. Keep an old
+	// key for as long as pages showing its tokens may still submit, then
+	// remove it. keyring.Key has the rules for IDs and secrets.
+	Keys []keyring.Key
+
+	// Key is the single key of releases before Keys: at least 32 bytes. It
+	// is accepted while set, and issues tokens when Keys is empty. With
+	// neither set, a random key is generated at startup, so tokens do not
+	// survive restarts and differ between instances.
 	Key []byte
 
 	// TrustedOrigins are additional origins (scheme://host[:port]) allowed
@@ -104,6 +112,7 @@ type Middleware struct {
 	acceptBearer   bool
 	cookie         CookieConfig
 	csrf           CSRFConfig
+	csrfKeys       [][]byte // the first issues tokens; all are accepted
 	cop            *http.CrossOriginProtection
 	trustedProxies []netip.Prefix
 	onError        func(http.ResponseWriter, *http.Request, int, error)
@@ -190,13 +199,19 @@ func New(cfg Config) (*Middleware, error) {
 	if m.csrf.FieldName == "" {
 		m.csrf.FieldName = "csrf_token"
 	}
-	if len(m.csrf.Key) == 0 {
-		m.csrf.Key = make([]byte, 32)
-		_, _ = rand.Read(m.csrf.Key)
-	} else if len(m.csrf.Key) < 32 {
+	legacy := m.csrf.Key
+	if len(m.csrf.Keys) == 0 && len(legacy) == 0 {
+		legacy = make([]byte, 32)
+		_, _ = rand.Read(legacy)
+	} else if len(legacy) > 0 && len(legacy) < 32 {
 		return nil, errors.New("httpauth: CSRF key must be at least 32 bytes")
 	}
-	m.csrf.Key = slices.Clone(m.csrf.Key)
+	ring, err := keyring.New(m.csrf.Keys, legacy)
+	if err != nil {
+		return nil, fmt.Errorf("httpauth: CSRF: %w", err)
+	}
+	m.csrfKeys = ring.Secrets()
+	m.csrf.Keys, m.csrf.Key = nil, nil
 
 	m.cop = http.NewCrossOriginProtection()
 	for _, o := range m.csrf.TrustedOrigins {
@@ -405,7 +420,11 @@ func (m *Middleware) CSRFToken(r *http.Request) string {
 }
 
 func (m *Middleware) csrfFor(sessionID string) string {
-	mac := hmac.New(sha256.New, m.csrf.Key)
+	return csrfToken(m.csrfKeys[0], sessionID)
+}
+
+func csrfToken(key []byte, sessionID string) string {
+	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte("iam-csrf-v1:" + sessionID))
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
@@ -415,8 +434,14 @@ func (m *Middleware) validCSRF(r *http.Request, sessionID string) bool {
 	if got == "" && isForm(r) {
 		got = r.PostFormValue(m.csrf.FieldName)
 	}
-	want := m.csrfFor(sessionID)
-	return got != "" && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+	if got == "" {
+		return false
+	}
+	ok := 0
+	for _, k := range m.csrfKeys {
+		ok |= subtle.ConstantTimeCompare([]byte(got), []byte(csrfToken(k, sessionID)))
+	}
+	return ok == 1
 }
 
 func isForm(r *http.Request) bool {

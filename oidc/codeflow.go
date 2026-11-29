@@ -2,11 +2,7 @@ package oidc
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -20,6 +16,8 @@ import (
 
 	gooidc "github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
+
+	"github.com/kararnab/iam/v2/keyring"
 )
 
 var (
@@ -69,9 +67,15 @@ type CodeFlowConfig struct {
 	// Scopes are requested in addition to "openid". Default: email, profile.
 	Scopes []string
 
-	// Key encrypts and authenticates the flow cookie; at least 32 bytes.
-	// Give every instance the same key, so a callback can land on any of
-	// them.
+	// Keys encrypt and authenticate the flow cookie, and can be rotated:
+	// Keys[0] seals, every key opens. Give every instance the same keys,
+	// so a callback can land on any of them. After rotating, keep the old
+	// key for TTL (sign-ins already under way), then remove it.
+	// keyring.Key has the rules for IDs and secrets.
+	Keys []keyring.Key
+
+	// Key is the single key of releases before Keys: at least 32 bytes. It
+	// opens cookies while set, and seals when Keys is empty.
 	Key []byte
 
 	// CookieName defaults to "__Host-iam-oidc-<provider name>", or
@@ -108,7 +112,8 @@ type CodeFlowConfig struct {
 type CodeFlow struct {
 	p        *Provider
 	oauth    oauth2.Config
-	aead     cipher.AEAD
+	keys     *keyring.Ring
+	label    string
 	cookie   string
 	insecure bool
 	ttl      time.Duration
@@ -138,8 +143,12 @@ func NewCodeFlow(p *Provider, cfg CodeFlowConfig) (*CodeFlow, error) {
 	if u.Scheme != "https" && !cfg.Insecure {
 		return nil, errors.New("oidc: RedirectURL must use https (or set Insecure for local development)")
 	}
-	if len(cfg.Key) < 32 {
-		return nil, errors.New("oidc: Key must be at least 32 bytes")
+	if len(cfg.Keys) == 0 && len(cfg.Key) < 32 {
+		return nil, errors.New("oidc: Key must be at least 32 bytes (or set Keys)")
+	}
+	ring, err := keyring.New(cfg.Keys, cfg.Key)
+	if err != nil {
+		return nil, fmt.Errorf("oidc: %w", err)
 	}
 	if cfg.TTL == 0 {
 		cfg.TTL = 10 * time.Minute
@@ -164,18 +173,6 @@ func NewCodeFlow(p *Provider, cfg CodeFlowConfig) (*CodeFlow, error) {
 		return nil, errors.New("oidc: __Host- cookies require Secure")
 	}
 
-	// A key per provider, so one flow's cookie never opens another's.
-	mac := hmac.New(sha256.New, cfg.Key)
-	mac.Write([]byte("iam-oidc-flow-v1:" + p.name))
-	block, err := aes.NewCipher(mac.Sum(nil))
-	if err != nil {
-		return nil, err
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-
 	scopes := cfg.Scopes
 	if scopes == nil {
 		scopes = []string{"email", "profile"}
@@ -195,7 +192,8 @@ func NewCodeFlow(p *Provider, cfg CodeFlowConfig) (*CodeFlow, error) {
 			RedirectURL:  cfg.RedirectURL,
 			Scopes:       scopes,
 		},
-		aead:     aead,
+		keys:     ring,
+		label:    "iam-oidc-flow-v1:" + p.name, // a key per provider: one flow's cookie never opens another's
 		cookie:   name,
 		insecure: cfg.Insecure,
 		ttl:      cfg.TTL,
@@ -333,9 +331,10 @@ func (f *CodeFlow) seal(st flowState) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	nonce := make([]byte, f.aead.NonceSize())
-	_, _ = rand.Read(nonce)
-	sealed := f.aead.Seal(nonce, nonce, plain, []byte(f.cookie))
+	sealed, err := f.keys.Seal(f.label, plain, []byte(f.cookie))
+	if err != nil {
+		return "", err
+	}
 	return base64.RawURLEncoding.EncodeToString(sealed), nil
 }
 
@@ -353,11 +352,10 @@ func (f *CodeFlow) open(r *http.Request) (flowState, bool) {
 		return st, false
 	}
 	sealed, err := base64.RawURLEncoding.DecodeString(found[0])
-	if err != nil || len(sealed) < f.aead.NonceSize() {
+	if err != nil {
 		return st, false
 	}
-	n := f.aead.NonceSize()
-	plain, err := f.aead.Open(nil, sealed[:n], sealed[n:], []byte(f.cookie))
+	plain, _, err := f.keys.Open(f.label, sealed, []byte(f.cookie))
 	if err != nil || json.Unmarshal(plain, &st) != nil {
 		return st, false
 	}

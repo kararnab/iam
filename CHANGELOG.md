@@ -11,6 +11,49 @@ sub-modules.
 
 ## [Unreleased]
 
+Every long-lived key can now be rotated, and a signing key can be revoked by
+ID ([#39](https://github.com/kararnab/iam/issues/39)). Everything is
+additive: with only the existing `Key` fields set, sealed values, CSRF
+tokens and behaviour are the same as in v2.4.0. Once `Keys` is set, values
+are sealed in a new format that v2.4.0 cannot open, so roll back only before
+then.
+
+### Added
+
+- Package `keyring`: seals small values under rotatable keys with IDs.
+  `Keys[0]` seals and every key opens. Values name their key (a version
+  byte plus the ID). Values sealed before keyrings, with no prefix, open
+  with the legacy single key. Derivation and cipher are unchanged:
+  HMAC-SHA256(key, label), then AES-256-GCM.
+- `MFAConfig.Keys` for the key that seals TOTP secrets and login
+  challenges. A factor moves to the active key after its next accepted
+  code, or at once with the new `iam.MFAKeys.ResealTOTP`, which is also on
+  `iam.Services`. Resealing uses the new optional store interface
+  `mfa.SecretResealer`, an atomic swap of the secret alone (implemented by
+  `memstore.MFA` and `pgstore.MFA`, and checked by `storetest.MFA`). A
+  whole-factor `PutTOTP` could undo a concurrent step advance or bring back
+  a used recovery code, so it is never used for this. New error
+  `iam.ErrMFAResealUnsupported`.
+- `httpauth.CSRFConfig.Keys`: `Keys[0]` issues CSRF tokens and every key is
+  accepted.
+- `oidc.CodeFlowConfig.Keys` and `webauthn.Config.Keys` for the flow cookie
+  and the ceremony state.
+- `keys.MemoryProvider.Revoke(id)` removes one old signing key at once (new
+  error `keys.ErrUnknownKey`). The active key can't be revoked: rotate
+  first.
+- `keys.Key.NotAfter` retires a key at a set time: it stops issuing and
+  verifying, and `PublicJWKS` leaves it out, even while the provider still
+  holds it. The JWT and PASETO issuers and verifiers honour it.
+- `jwt.RemoteKeysConfig.MaxStale`: past it, with every fetch failing,
+  `RemoteKeys` trusts no key until a fetch succeeds. Blocking the fetch can
+  then no longer keep a withdrawn key alive. Zero keeps today's behaviour.
+
+### Changed
+
+- The `MFA.Key`, `CSRFConfig.Key`, `CodeFlowConfig.Key` and
+  `webauthn.Config.Key` fields are now the legacy key: still accepted, and
+  still the sealing key when `Keys` is empty.
+
 ## [2.4.0] — 2026-11-16
 
 Fixes for gaps found while integrating iam into CodeAtlas, where the

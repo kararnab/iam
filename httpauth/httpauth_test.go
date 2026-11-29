@@ -16,6 +16,7 @@ import (
 	"github.com/kararnab/iam/v2"
 	"github.com/kararnab/iam/v2/audit"
 	"github.com/kararnab/iam/v2/httpauth"
+	"github.com/kararnab/iam/v2/keyring"
 	"github.com/kararnab/iam/v2/memstore"
 	"github.com/kararnab/iam/v2/password"
 	"github.com/kararnab/iam/v2/policy"
@@ -587,5 +588,88 @@ func TestRequireMFA(t *testing.T) {
 	}
 	if code := serve(httpauth.WithSubject(ctx, subject, &iam.SessionInfo{ID: "s", Mode: session.ModeCookie, MFA: true})); code != 204 {
 		t.Fatalf("MFA session = %d", code)
+	}
+}
+
+func TestCSRFKeyRotation(t *testing.T) {
+	oldKey := keyring.Key{ID: "old", Secret: []byte("an old CSRF key of 32 bytes ok!!")}
+	newKey := keyring.Key{ID: "new", Secret: []byte("a new CSRF key, also 32 bytes!!!")}
+	legacy := []byte("the v2.4.0 single CSRF key 32 b!")
+
+	// The token a page got from a middleware with the old configuration.
+	e := newEnv(t, httpauth.Config{CSRF: httpauth.CSRFConfig{Key: legacy}})
+	c, legacyToken := e.login(t, "editor@example.com")
+
+	post := func(t *testing.T, csrf httpauth.CSRFConfig, token string) int {
+		t.Helper()
+		auth, err := httpauth.New(httpauth.Config{Service: e.svc, CSRF: csrf})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := auth.Protect(auth.RequirePermission("write", "book", nil)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})))
+		r := httptest.NewRequest("POST", "/books", nil)
+		r.AddCookie(c)
+		r.Header.Set("X-CSRF-Token", token)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	issued := func(t *testing.T, csrf httpauth.CSRFConfig) string {
+		t.Helper()
+		auth, err := httpauth.New(httpauth.Config{Service: e.svc, CSRF: csrf})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tok string
+		h := auth.Protect(auth.RequireAuth(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { tok = auth.CSRFToken(r) })))
+		r := httptest.NewRequest("GET", "/me", nil)
+		r.AddCookie(c)
+		h.ServeHTTP(httptest.NewRecorder(), r)
+		if tok == "" {
+			t.Fatal("no CSRF token issued")
+		}
+		return tok
+	}
+
+	if got := issued(t, httpauth.CSRFConfig{Key: legacy}); got != legacyToken {
+		t.Fatal("a legacy-only middleware issues different tokens than v2.4.0")
+	}
+
+	rotated := httpauth.CSRFConfig{Keys: []keyring.Key{newKey}, Key: legacy}
+	if code := post(t, rotated, legacyToken); code != 200 {
+		t.Fatalf("legacy token after rotation = %d", code)
+	}
+	newToken := issued(t, rotated)
+	if newToken == legacyToken {
+		t.Fatal("rotation did not change the issued token")
+	}
+	if code := post(t, rotated, newToken); code != 200 {
+		t.Fatalf("new token = %d", code)
+	}
+
+	oldToken := issued(t, httpauth.CSRFConfig{Keys: []keyring.Key{oldKey}})
+	if code := post(t, httpauth.CSRFConfig{Keys: []keyring.Key{newKey, oldKey}}, oldToken); code != 200 {
+		t.Fatalf("token of a retained older key = %d", code)
+	}
+
+	retired := httpauth.CSRFConfig{Keys: []keyring.Key{newKey}}
+	if code := post(t, retired, legacyToken); code != 403 {
+		t.Fatalf("legacy token after the legacy key was removed = %d", code)
+	}
+	if code := post(t, retired, oldToken); code != 403 {
+		t.Fatalf("token of a removed key = %d", code)
+	}
+	if code := post(t, retired, newToken); code != 200 {
+		t.Fatalf("new token after retiring = %d", code)
+	}
+
+	for name, bad := range map[string]httpauth.CSRFConfig{
+		"short key in Keys": {Keys: []keyring.Key{{ID: "k", Secret: []byte("short")}}},
+		"duplicate IDs":     {Keys: []keyring.Key{newKey, newKey}},
+		"short legacy":      {Keys: []keyring.Key{newKey}, Key: []byte("short")},
+	} {
+		if _, err := httpauth.New(httpauth.Config{Service: e.svc, CSRF: bad}); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }

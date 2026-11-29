@@ -245,3 +245,44 @@ func TestParseJWKSFilters(t *testing.T) {
 		t.Fatal("garbage accepted")
 	}
 }
+
+func TestPublicJWKSOmitsRetiredKeys(t *testing.T) {
+	retired := newEdKey(t, "ed-old")
+	retired.NotAfter = time.Now().Add(-time.Minute)
+	kp := keys.NewMemoryProvider(retired)
+	_ = kp.Rotate(newEdKey(t, "ed-new"))
+	set := PublicJWKS(kp)
+	if len(set.Keys) != 1 || set.Keys[0].Kid != "ed-new" {
+		t.Fatalf("JWKS = %+v", set.Keys)
+	}
+}
+
+func TestRemoteKeysMaxStale(t *testing.T) {
+	ctx := context.Background()
+	srv := newJWKSServer(t, keys.NewMemoryProvider(newEdKey(t, "ed-a")))
+	if _, err := NewRemoteKeys(ctx, srv.srv.URL, RemoteKeysConfig{AllowHTTP: true, RefreshInterval: time.Minute, MaxStale: time.Minute}); err == nil {
+		t.Fatal("MaxStale not above RefreshInterval accepted")
+	}
+	remote, err := NewRemoteKeys(ctx, srv.srv.URL, RemoteKeysConfig{
+		AllowHTTP: true, RefreshInterval: 10 * time.Millisecond, MinRefreshInterval: time.Millisecond, MaxStale: 60 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.fail.Store(true)
+	if _, ok := remote.FindKey("ed-a"); !ok {
+		t.Fatal("key dropped before MaxStale")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if _, ok := remote.FindKey("ed-a"); ok {
+		t.Fatal("key still trusted past MaxStale with the issuer unreachable")
+	}
+	if len(remote.VerificationKeys()) != 0 {
+		t.Fatal("VerificationKeys returned keys past MaxStale")
+	}
+	srv.fail.Store(false)
+	time.Sleep(5 * time.Millisecond) // past MinRefreshInterval
+	if _, ok := remote.FindKey("ed-a"); !ok {
+		t.Fatal("key not trusted again after a successful fetch")
+	}
+}
