@@ -68,12 +68,20 @@ then.
   `SupportedAlgorithms`, `CredentialAlgorithm(cred)` and
   `Provider.AlgorithmAllowed`, to find credentials a narrower policy would
   refuse.
+- `docs/crypto.md`: every primitive iam uses, where it is used and how its
+  key rotates, plus post-quantum notes
+  ([#43](https://github.com/kararnab/iam/issues/43)).
+- Tests: `TestCoreCryptoImports` (the core imports no RSA, ECDSA or legacy
+  primitives, and SHA-1 only for TOTP), and JWT algorithm-confusion and
+  header-key-injection tables covering every signing algorithm an attacker
+  could use against HS256 and EdDSA keys.
 
 ### Changed
 
 - The `MFA.Key`, `CSRFConfig.Key`, `CodeFlowConfig.Key` and
   `webauthn.Config.Key` fields are now the legacy key: still accepted, and
   still the sealing key when `Keys` is empty.
+- CI pins govulncheck (v1.10.0) instead of `@latest`.
 
 ## [2.4.0] — 2026-11-16
 

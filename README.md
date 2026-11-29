@@ -277,6 +277,7 @@ again revokes the whole session.
   - [Audit](docs/audit.md): event types and sinks
   - [Metrics](docs/metrics.md): counters and Prometheus
   - [Access tokens](docs/tokens.md): JWT, PASETO, key rotation, JWKS
+- [Cryptography](docs/crypto.md): every primitive, its key and how it rotates
 - [Architecture](docs/architecture.md) and the [security model](SECURITY.md)
 
 ## The demo app
