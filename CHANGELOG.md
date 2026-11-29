@@ -4,19 +4,27 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-Each module is tagged separately and the versions move together: `v2.4.0`
-for the core module, and `oidc/v2.4.0`, `paseto/v2.4.0`, `pgstore/v2.4.0`,
-`redisstore/v2.4.0`, `prometheus/v2.4.0` and `webauthn/v2.4.0` for the
+Each module is tagged separately and the versions move together: `v2.5.0`
+for the core module, and `oidc/v2.5.0`, `paseto/v2.5.0`, `pgstore/v2.5.0`,
+`redisstore/v2.5.0`, `prometheus/v2.5.0` and `webauthn/v2.5.0` for the
 sub-modules.
 
 ## [Unreleased]
 
-Every long-lived key can now be rotated, and a signing key can be revoked by
-ID ([#39](https://github.com/kararnab/iam/issues/39)). Everything is
-additive: with only the existing `Key` fields set, sealed values, CSRF
-tokens and behaviour are the same as in v2.4.0. Once `Keys` is set, values
-are sealed in a new format that v2.4.0 cannot open, so roll back only before
-then.
+## [2.5.0] — 2026-11-29
+
+Cryptographic hardening from a review of iam's cryptography
+([docs/crypto.md](docs/crypto.md)). Every long-lived key can now be rotated,
+and a signing key can be revoked by ID
+([#39](https://github.com/kararnab/iam/issues/39)). Passkeys get an algorithm
+policy, so RSA (or any algorithm) can be turned off
+([#41](https://github.com/kararnab/iam/issues/41)). Recovery codes are longer
+and, with `MFA.Keys`, keyed ([#42](https://github.com/kararnab/iam/issues/42)).
+Everything is additive: with only the existing `Key` fields set and
+`webauthn.Config.Algorithms` empty, behaviour and stored formats are the
+same as in v2.4.0. Once `Keys` is set, values are sealed (and recovery
+codes hashed) in formats v2.4.0 cannot read, so roll back only before then.
+No schema changes. The sub-modules require core `v2.5.0`.
 
 ### Added
 
@@ -431,7 +439,8 @@ requires for major versions above 1.
   ever committed**: `.env` (`JWT_SECRET_KEY`) was tracked in git history
   before this release.
 
-[Unreleased]: https://github.com/kararnab/iam/compare/v2.4.0...HEAD
+[Unreleased]: https://github.com/kararnab/iam/compare/v2.5.0...HEAD
+[2.5.0]: https://github.com/kararnab/iam/releases/tag/v2.5.0
 [2.4.0]: https://github.com/kararnab/iam/releases/tag/v2.4.0
 [2.3.0]: https://github.com/kararnab/iam/releases/tag/v2.3.0
 [2.2.0]: https://github.com/kararnab/iam/releases/tag/v2.2.0

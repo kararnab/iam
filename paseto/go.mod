@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	aidanwoods.dev/go-paseto v1.6.0
-	github.com/kararnab/iam/v2 v2.4.0
+	github.com/kararnab/iam/v2 v2.5.0
 )
 
 require (
