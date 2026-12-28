@@ -68,9 +68,21 @@ corp, err := oidc.New(ctx, oidc.Config{
 })
 ```
 
-`New` fetches the issuer's discovery document; pass a long-lived context.
+`New` fetches the issuer's discovery document. Both `IssuerURL` and the
+discovered `jwks_uri` require HTTPS. Set `Config.Insecure` to allow HTTP
+only for local development and tests.
 The provider verifies the signature, issuer, audience (your client ID),
 expiry and, when given, the nonce.
+
+By default the provider accepts supported signing algorithms from discovery,
+falling back to RS256. Set `SigningAlgs` to narrow the list. `New` fails if
+the list is empty or has no overlap with discovery. `MinRSABits` defaults
+to 2048 and applies only to RSA keys.
+
+Cached keys expire after `KeyCacheMaxAge` (default 15 minutes). If the
+issuer is unreachable, expired keys cannot verify tokens. After a key
+withdrawal, call `corp.RefreshKeys(ctx)` to reload immediately. A failed
+refresh leaves the original expiry unchanged.
 
 The **nonce must come from your server**: generate it when you start the
 sign-in, keep it in server-side state, and put it into `params["nonce"]`

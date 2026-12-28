@@ -27,7 +27,7 @@ legacy single `Key`.
 | Module | Primitives | Key and rotation |
 |---|---|---|
 | `paseto` (`aidanwoods.dev/go-paseto`) | v4.local (XChaCha20 + BLAKE2b) or v4.public (Ed25519), pinned per key | `keys.Provider`, as for JWT |
-| `oidc` (`coreos/go-oidc`, `go-jose`) | ID tokens: the algorithms the issuer's discovery document lists, among RS256-512, PS256-512, ES256-512 and EdDSA | the issuer's JWKS |
+| `oidc` (`coreos/go-oidc`, `go-jose`) | ID tokens use discovered RS256-512, PS256-512, ES256-512 or EdDSA, narrowed by `SigningAlgs`. `MinRSABits` defaults to 2048 | HTTPS discovery and JWKS unless `Insecure`. `KeyCacheMaxAge` defaults to 15 minutes. `RefreshKeys` reloads immediately |
 | `oidc` code flow | AES-256-GCM flow cookie; PKCE S256 | `CodeFlowConfig.Keys` |
 | `webauthn` (`go-webauthn/webauthn`) | credentials: `Config.Algorithms` (default ES256-512, RS256-512, PS256-512, EdDSA; ML-DSA-44/65/87 with Go 1.27) | per credential ([passkeys](passkeys.md)) |
 | `webauthn` ceremony state | AES-256-GCM | `Config.Keys` |

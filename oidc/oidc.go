@@ -15,7 +15,9 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
+	"time"
 
 	gooidc "github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
@@ -46,6 +48,24 @@ type Config struct {
 
 	// RequireNonce rejects tokens unless params["nonce"] is set and matches.
 	RequireNonce bool
+
+	// SigningAlgs restricts ID token signing algorithms to a nonempty subset
+	// of those advertised by the issuer. Nil accepts all supported algorithms
+	// in discovery, falling back to RS256.
+	SigningAlgs []string
+
+	// KeyCacheMaxAge limits how long cached keys are trusted. Default 15 minutes.
+	KeyCacheMaxAge time.Duration
+
+	// MinRSABits is the minimum RSA modulus size in bits. Default 2048.
+	MinRSABits int
+
+	// Insecure allows HTTP for IssuerURL and jwks_uri. Only for local
+	// development and tests.
+	Insecure bool
+
+	// Now returns the current time for token and key expiry. Nil means time.Now.
+	Now func() time.Time
 }
 
 // Provider implements provider.AuthProvider.
@@ -59,6 +79,7 @@ type Provider struct {
 	name     string
 	clientID string
 	endpoint oauth2.Endpoint
+	keySet   *jwksKeySet
 	verifier *gooidc.IDTokenVerifier
 	issuers  []string
 	nonce    bool
@@ -66,11 +87,86 @@ type Provider struct {
 
 var _ provider.AuthProvider = (*Provider)(nil)
 
-// New discovers the issuer and returns a provider. ctx is used for discovery
-// and for later key refreshes, so pass a long-lived context.
+const (
+	defaultKeyCacheMaxAge = 15 * time.Minute
+	defaultMinRSABits     = 2048
+)
+
+func validEndpoint(raw string, insecure bool) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Hostname() != "" && u.Fragment == "" && (u.Scheme == "https" || (insecure && u.Scheme == "http"))
+}
+
+func supportedAlg(alg string) bool {
+	switch alg {
+	case gooidc.RS256, gooidc.RS384, gooidc.RS512,
+		gooidc.PS256, gooidc.PS384, gooidc.PS512,
+		gooidc.ES256, gooidc.ES384, gooidc.ES512, gooidc.EdDSA:
+		return true
+	}
+	return false
+}
+
+func validateSigningAlgs(want []string) error {
+	if want != nil && len(want) == 0 {
+		return errors.New("oidc: SigningAlgs must not be empty")
+	}
+	for i, a := range want {
+		if !supportedAlg(a) {
+			return fmt.Errorf("oidc: unsupported signing algorithm %q", a)
+		}
+		if slices.Contains(want[:i], a) {
+			return fmt.Errorf("oidc: signing algorithm %q listed twice", a)
+		}
+	}
+	return nil
+}
+
+func signingAlgs(want, discovered []string) ([]string, error) {
+	if err := validateSigningAlgs(want); err != nil {
+		return nil, err
+	}
+	if len(discovered) == 0 {
+		discovered = []string{gooidc.RS256}
+	}
+	var allowed []string
+	for _, a := range discovered {
+		if supportedAlg(a) && (want == nil || slices.Contains(want, a)) && !slices.Contains(allowed, a) {
+			allowed = append(allowed, a)
+		}
+	}
+	if len(allowed) == 0 {
+		if want != nil {
+			return nil, errors.New("oidc: issuer advertises no allowed signing algorithm")
+		}
+		return []string{gooidc.RS256}, nil
+	}
+	return allowed, nil
+}
+
+// New discovers the issuer and returns a provider. An HTTP client in ctx
+// is also used for key refreshes unless the caller supplies another.
 func New(ctx context.Context, cfg Config) (*Provider, error) {
 	if cfg.IssuerURL == "" || cfg.ClientID == "" {
 		return nil, errors.New("oidc: IssuerURL and ClientID are required")
+	}
+	if !validEndpoint(cfg.IssuerURL, cfg.Insecure) {
+		return nil, errors.New("oidc: IssuerURL must be an absolute HTTPS URL (HTTP allowed with Insecure)")
+	}
+	if cfg.KeyCacheMaxAge < 0 || cfg.MinRSABits < 0 {
+		return nil, errors.New("oidc: KeyCacheMaxAge and MinRSABits must be nonnegative")
+	}
+	if err := validateSigningAlgs(cfg.SigningAlgs); err != nil {
+		return nil, err
+	}
+	if cfg.KeyCacheMaxAge == 0 {
+		cfg.KeyCacheMaxAge = defaultKeyCacheMaxAge
+	}
+	if cfg.MinRSABits == 0 {
+		cfg.MinRSABits = defaultMinRSABits
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
 	}
 	if cfg.Name == "" {
 		cfg.Name = "oidc"
@@ -80,20 +176,43 @@ func New(ctx context.Context, cfg Config) (*Provider, error) {
 		return nil, fmt.Errorf("oidc: discovery: %w", err)
 	}
 
+	var meta struct {
+		JWKSURL    string   `json:"jwks_uri"`
+		Algorithms []string `json:"id_token_signing_alg_values_supported"`
+	}
+	if err := op.Claims(&meta); err != nil {
+		return nil, fmt.Errorf("oidc: discovery metadata: %w", err)
+	}
+	if !validEndpoint(meta.JWKSURL, cfg.Insecure) {
+		return nil, errors.New("oidc: jwks_uri must be an absolute HTTPS URL (HTTP allowed with Insecure)")
+	}
+	allowed, err := signingAlgs(cfg.SigningAlgs, meta.Algorithms)
+	if err != nil {
+		return nil, err
+	}
+	ks := newKeySet(ctx, meta.JWKSURL, allowed, cfg)
+
 	// go-oidc checks a single issuer. When several spellings are accepted,
 	// its check is replaced by the explicit list below, never dropped.
 	return &Provider{
 		name:     cfg.Name,
 		clientID: cfg.ClientID,
 		endpoint: op.Endpoint(),
-		verifier: op.Verifier(&gooidc.Config{
-			ClientID:        cfg.ClientID,
-			SkipIssuerCheck: len(cfg.AdditionalIssuers) > 0,
+		keySet:   ks,
+		verifier: gooidc.NewVerifier(cfg.IssuerURL, ks, &gooidc.Config{
+			SupportedSigningAlgs: allowed,
+			Now:                  cfg.Now,
+			ClientID:             cfg.ClientID,
+			SkipIssuerCheck:      len(cfg.AdditionalIssuers) > 0,
 		}),
 		issuers: append([]string{cfg.IssuerURL}, cfg.AdditionalIssuers...),
 		nonce:   cfg.RequireNonce,
 	}, nil
 }
+
+// RefreshKeys fetches the issuer's keys now. On failure the cached keys
+// remain usable until KeyCacheMaxAge.
+func (p *Provider) RefreshKeys(ctx context.Context) error { return p.keySet.refresh(ctx) }
 
 // NewGoogle returns a provider named "google" for Google ID tokens.
 func NewGoogle(ctx context.Context, clientID string) (*Provider, error) {

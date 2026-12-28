@@ -97,7 +97,7 @@ var flowKey = []byte("0123456789abcdef0123456789abcdef")
 
 func newFlow(t *testing.T, a *authServer, mutate func(*CodeFlowConfig)) (*Provider, *CodeFlow) {
 	t.Helper()
-	p, err := New(context.Background(), Config{Name: "corp", IssuerURL: a.srv.URL, ClientID: "client-1", RequireNonce: true})
+	p, err := New(context.Background(), Config{Insecure: true, Name: "corp", IssuerURL: a.srv.URL, ClientID: "client-1", RequireNonce: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +295,7 @@ func TestCodeFlowReturnTo(t *testing.T) {
 
 func TestNewCodeFlowValidates(t *testing.T) {
 	a := newAuthServer(t)
-	p, err := New(context.Background(), Config{IssuerURL: a.srv.URL, ClientID: "client-1"})
+	p, err := New(context.Background(), Config{Insecure: true, IssuerURL: a.srv.URL, ClientID: "client-1"})
 	if err != nil {
 		t.Fatal(err)
 	}
